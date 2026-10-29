@@ -68,9 +68,22 @@ class Netease extends NeteaseClient {
 
   /** ---- QR login ---- */
   async qrCreate() {
-    // The unikey must come from the encrypted endpoint or the poll will 800.
-    const j = await this.post('/login/qrcode/unikey', { type: 1 });
-    return { key: j.unikey, url: `https://music.163.com/login?codekey=${j.unikey}` };
+    // App 方言优先。用户 m46693：网页方言的 `/login/qrcode/unikey` 在这台机器上
+    // 直接被 -462 风控门拦下（连二维码都发不出来），而 App 方言同一条接口回 200。
+    // 实测（`_probe/probe-gate-scope.cjs`）：weapi type=1 / type=5 全是 -462，
+    // appapi type=1 正常给 unikey。
+    let key = '';
+    try {
+      const j = await this.postApp('/api/login/qrcode/unikey', { type: 1 }, true);
+      key = j.unikey || '';
+    } catch { /* 落到下面的网页方言 */ }
+    if (!key) {
+      // The unikey must come from an encrypted endpoint or the poll will 800.
+      const j = await this.post('/login/qrcode/unikey', { type: 1 });
+      key = j.unikey;
+    }
+    if (!key) throw new ApiError(-1, '没能取到二维码，请稍后再试');
+    return { key, url: `https://music.163.com/login?codekey=${key}` };
   }
 
   async qrPoll(key) {
@@ -82,14 +95,20 @@ class Netease extends NeteaseClient {
     // `_parse` 见到 `code: 803 !== 200` 就抛 ApiError，`j.cookie` 连同 profile
     // 一起被吞掉，只留下一个裸 code。所以界面上永远停在「扫描成功，请在手机上确认」。
     //
-    // 改成 `post(..., lenient = true)`：非 200 也把响应体原样返回，
-    // 801/802/803/800 这四种「正常业务状态」才走得下去。
-    // 外面仍要 try/catch —— lenient 只放行业务码，网络层异常照样要兜住。
+    // 改成 lenient：非 200 也把响应体原样返回，801/802/803/800 这四种
+    // 「正常业务状态」才走得下去。外面仍要 try/catch —— lenient 只放行业务码。
+    //
+    // 通道也跟着 `qrCreate` 走 App 方言（网页方言在这台机器上连 unikey 都拿不到）。
     let j
     try {
-      j = await this.post('/login/qrcode/client/login', { key, type: 1 }, true)
+      j = await this.postApp('/api/login/qrcode/client/login', { key, type: 1 }, true)
     } catch (e) {
-      return { code: e.code ?? -1, message: e.message }
+      // App 方言不通（网络 / 服务端变更）时退回网页方言，别让扫码登录整体失灵。
+      try {
+        j = await this.post('/login/qrcode/client/login', { key, type: 1 }, true)
+      } catch (e2) {
+        return { code: e2.code ?? e.code ?? -1, message: e2.message || e.message }
+      }
     }
     // 800 expired, 801 waiting, 802 scanned-awaiting-confirm, 803 success
     //
@@ -101,16 +120,70 @@ class Netease extends NeteaseClient {
     // 而 `_absorb()` 只读 `res.headers.getSetCookie()`，jar 里永远没有
     // MUSIC_U，于是 `isLoggedIn` 一直是 false —— 界面上就是「扫码成功了
     // 但什么都没发生」。这里把响应体里的 cookie 收进 jar。
-    if (j && j.cookie) {
-      // 分隔符可能是 `;` 也可能是 `;;`，两种都拆一遍。
-      // 用「合并」而不是 `setCookieString`（那个会先 clear）：轮询过程中
-      // 已经攒下的 NMTID 之类不该被这一串覆盖掉。
-      for (const part of String(j.cookie).replace(/;;/g, ';').split(';')) {
-        const i = part.indexOf('=');
-        if (i > 0) this.cookies.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
-      }
-    }
+    this._absorbCookieField(j)
     return { code: j.code, message: j.message, profile: j.profile || null, cookie: j.cookie || null };
+  }
+
+  /**
+   * 把响应体里那串 `cookie` 合并进 jar。
+   *
+   * 扫码登录 803、以及部分 App 方言接口不用 `Set-Cookie` 下发登录态，而是
+   * 直接把 `"MUSIC_U=...;;__csrf=..."` 塞在 JSON 里。用「合并」而不是
+   * `setCookieString`（那个会先 clear）：轮询过程中攒下的 NMTID 之类不该被覆盖。
+   */
+  _absorbCookieField(j) {
+    if (!j || !j.cookie) return;
+    for (const part of String(j.cookie).replace(/;;/g, ';').split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0) this.cookies.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
+    }
+  }
+
+  /**
+   * App 方言登录（绕过 -462 风控门）。
+   *
+   * 用户 m46693：密码登录必定弹「网易云要求先完成安全验证」。实测（探针
+   * `_probe/probe-login-shapes.cjs`、`probe-login-app.cjs`）：
+   *
+   *   weapi  /login/cellphone   → -462「检测到您的网络环境存在风险」（verifyToken:null）
+   *   weapi  /w/login/cellphone → 同样 -462
+   *   appapi /api/login/cellphone → 501「账号或密码错误」
+   *
+   * 最后一条说明 App 方言**根本没走那道门**，它老老实实在验密码：错密码回
+   * 501、错验证码回 503，都是正常业务码。所以登录一律先走这条，网页方言
+   * 只当兜底。
+   *
+   * @returns {{code:number, message:string, profile:object|null, payload:object|null}}
+   *   `code === 200` 表示登录态已经进 jar（`isLoggedIn` 为真）。
+   */
+  async _loginApp(body) {
+    const attempts = [
+      ['/api/login/cellphone', body],
+      // 网页版登录页那条（带 type/https），App 方言下同样可用。
+      ['/api/w/login/cellphone', { type: '1', https: 'true', ...body }],
+    ];
+    let last = { code: -1, message: '登录失败', payload: null };
+    for (const [path, data] of attempts) {
+      let j;
+      try {
+        j = await this.postApp(path, data, true);
+      } catch (e) {
+        last = { code: e.code ?? -1, message: e.message || '登录失败', payload: e.payload || null };
+        continue;
+      }
+      this._absorbCookieField(j);
+      const code = Number(j.code);
+      if (code === 200 || this.isLoggedIn) {
+        return { code: 200, message: 'ok', profile: j.profile || null, payload: j };
+      }
+      last = { code, message: j.message || j.msg || `code ${code}`, payload: j };
+    }
+    return last;
+  }
+
+  /** 凭据错误（账号密码错、验证码错）—— 这些是最终答案，不必再撞风控门。 */
+  _isCredentialError(code) {
+    return code === 501 || code === 502 || code === 503;
   }
 
   /**
@@ -120,23 +193,57 @@ class Netease extends NeteaseClient {
    * 就成了「账号或密码错误」——密码明明是对的，用户怎么试都进不来。
    * 所以先把密码做一次 MD5 再塞进 `password` 字段（密文接口那边按
    * `md5_password || MD5(password)` 取值，两者等价，用后者兼容性更好）。
+   *
+   * 用户 m46693：密码是对的也弹「网易云要求先完成安全验证」。那是网页方言的
+   * -462 风控门 —— IP 被盯上时连**不存在的号码**都会先撞门（实测），所以
+   * 「换号」「换口子」都无效。现在先走 App 方言（见 [_loginApp]），网页方言
+   * 只做兜底。
    */
   async loginPhone(phone, password, countrycode = '86') {
+    const body = {
+      phone: String(phone),
+      countrycode: String(countrycode),
+      password: md5(password),
+      rememberLogin: 'true',
+    };
+
+    const app = await this._loginApp(body);
+    if (app.code === 200) {
+      return { code: 200, profile: app.profile || null, bindings: (app.payload && app.payload.bindings) || [] };
+    }
+
+    // 网页方言兜底：老版本一直能登进去的口子，留着以防 App 方言哪天被关。
+    let webErr = null;
     try {
-      const j = await this.post('/login/cellphone', {
-        phone: String(phone),
-        password: md5(password),
-        countrycode: String(countrycode),
-        rememberLogin: 'true',
-      });
-      return { code: j.code, profile: j.profile || null, bindings: j.bindings || [] };
+      const j = await this.post('/login/cellphone', body);
+      if (j.code === 200 || this.isLoggedIn) {
+        return { code: j.code, profile: j.profile || null, bindings: j.bindings || [] };
+      }
+      webErr = { code: j.code, message: j.message || '登录失败', payload: j };
     } catch (e) {
-      // 登录同样会撞账号级安全验证门 -462（换设备、短信验证码登录最常见）。
-      // 以前这里直接抛，界面只能显示一句「需要先完成手机号或短信验证」，
-      // 用户既不知道去哪儿验证、也不知道该做什么；现在按关注那套返回
-      // needVerify + 验证参数，界面把二维码/验证链接摆出来即可。
+      webErr = { code: e.code, message: e.message || '登录失败', payload: e.payload };
+    }
+
+    // 两条都不成时，挑对用户更有用的那句话：
+    //   App 方言明确说「账号或密码错误」→ 就是这个原因（网页方言的 -462 只是噪音）；
+    //   否则用网页方言的真实错误（可能是 -462 带 verifyToken，值得弹安全验证）。
+    if (this._isCredentialError(app.code)) {
+      const err = new Error(app.message);
+      err.code = app.code;
+      err.payload = app.payload;
+      throw err;
+    }
+    if (webErr) {
+      const e = new Error(webErr.message);
+      e.code = webErr.code;
+      e.payload = webErr.payload;
+      // -462 且带 verifyToken 才返回 needVerify；不带的话 loginOutcome 会原样抛出。
       return loginOutcome(e);
     }
+    const err = new Error(app.message);
+    err.code = app.code;
+    err.payload = app.payload;
+    throw err;
   }
 
   /**
@@ -183,6 +290,22 @@ class Netease extends NeteaseClient {
       countrycode: cc,
       rememberLogin: 'true',
     };
+
+    // 用户 m46693：验证码登录同样撞 -462。App 方言不撞门（实测错码回 503
+    // 「验证码错误」，说明它真的在校验），所以先走它。
+    const app = await this._loginApp(base);
+    if (app.code === 200) {
+      return { code: 200, profile: app.profile || null };
+    }
+    if (this._isCredentialError(app.code)) {
+      // 501/502/503 是「码不对 / 账号密码不对」这类最终答案，别再用网页方言
+      // 去撞 -462 把真实原因盖掉。
+      const err = new Error(app.message);
+      err.code = app.code;
+      err.payload = app.payload;
+      throw err;
+    }
+
     const attempts = [
       ['/w/login/cellphone', { type: '1', https: 'true', ...base }],
       ['/login/cellphone', { ...base }],

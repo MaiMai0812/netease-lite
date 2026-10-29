@@ -2187,6 +2187,36 @@
         }
       });
 
+      // 网页版登录（用户 m46953）：网页端能收到 6 位验证码，App 端只能拿到 4 位，
+      // 位数是服务端按风控档位下发的、客户端换请求换不来。与其继续跟服务端掰扯，
+      // 不如开一个真 Chromium 窗口让用户在网页版里登录，登录成功后主进程把
+      // Cookie 读出来，走和「粘贴 Cookie」完全相同的校验入库。
+      $('#btnWebLogin').addEventListener('click', async () => {
+        const err = $('#webErr');
+        err.textContent = '';
+        const btn = $('#btnWebLogin');
+        btn.disabled = true;
+        btn.textContent = '等待网页登录…';
+        try {
+          const r = await global.ne.auth.webLogin();
+          if (!r || !r.ok) {
+            if (r && r.cancelled) { err.textContent = '已取消'; return; }
+            throw new Error((r && r.message) || '网页版登录没有完成');
+          }
+          const st = await global.ne.auth.webLoginApply(r.cookie);
+          if (!st || !st.loggedIn) throw new Error('网页登录成功，但取回的 Cookie 无法通过校验，请重试');
+          await this.applyAuth(st);
+          U.toastOk('登录成功');
+          this.closeLogin();
+          this.go('daily');
+        } catch (e) {
+          err.textContent = api.explain(e);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '打开网页版登录';
+        }
+      });
+
       $('#btnCookieLogin').addEventListener('click', async () => {
         const raw = $('#cookieInput').value.trim();
         const err = $('#cookieErr');
@@ -2218,6 +2248,7 @@
       for (const t of $$('.login-tab')) t.classList.toggle('active', t.dataset.ltab === name);
       $('#paneQr').hidden = name !== 'qr';
       $('#panePhone').hidden = name !== 'phone';
+      $('#paneWeb').hidden = name !== 'web';
       $('#paneCookie').hidden = name !== 'cookie';
       if (name === 'qr') this.startQrLogin();
       else this.stopQrPoll();

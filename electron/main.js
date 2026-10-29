@@ -130,6 +130,44 @@ function saveConfig() {
   }, 250);
 }
 
+/**
+ * 用一串 Cookie 登录，成功才落盘。
+ *
+ * `isLoggedIn` 只看 jar 里**有没有** MUSIC_U，伪造或过期的值一样能过；真正
+ * 能证明这串 Cookie 有用的是 `/api/nuser/account/get` 回了 profile，所以必须
+ * 先验一次才允许写进 config.json。
+ *
+ * 「粘贴 Cookie」和「网页版登录」两条路共用这里（用户 m46953：网页版能收到
+ * 6 位验证码，让它拿 Cookie 再登进来）。
+ */
+async function applyCookieLogin(cookieStr) {
+  ne.setCookieString(cookieStr);
+  let verified = false;
+  try {
+    const acct = await ne.account();
+    verified = !!(acct && acct.profile);
+  } catch { /* unverified — treated as a failed login below */ }
+  const ok = verified && ne.isLoggedIn;
+  if (ok) {
+    config.cookie = ne.exportCookie();
+    config.profile = ne.profile;
+    saveConfig();
+  } else {
+    config.cookie = '';
+    config.profile = null;
+    ne.cookies.clear();
+    ne.profile = null;
+    saveConfig();
+  }
+  return {
+    ok,
+    loggedIn: ok,
+    hasCookie: !!config.cookie,
+    profile: ne.profile,
+    uid: ne.profile ? ne.profile.userId : null,
+  };
+}
+
 // ---------------------------------------------------------------- 缓存目录（第 13 点）
 //
 // Chromium 的缓存目录必须在 app ready 之前定好，`app.setPath('cache')` 之后
@@ -891,36 +929,7 @@ function registerIpc() {
 
   // Verifies the pasted cookie against the account endpoint before we keep it,
   // so the UI can say "invalid" instead of silently staying logged out.
-  ipcMain.handle('auth:setCookie', async (_e, cookieStr) => {
-    ne.setCookieString(cookieStr);
-    // `isLoggedIn` only checks that a MUSIC_U cookie is *present*, so a stale or
-    // forged value would pass. The account call is what actually proves the
-    // cookie works, so a successful fetch is required before we persist it.
-    let verified = false;
-    try {
-      const acct = await ne.account();
-      verified = !!(acct && acct.profile);
-    } catch { /* unverified — treated as a failed login below */ }
-    const ok = verified && ne.isLoggedIn;
-    if (ok) {
-      config.cookie = ne.exportCookie();
-      config.profile = ne.profile;
-      saveConfig();
-    } else {
-      config.cookie = '';
-      config.profile = null;
-      ne.cookies.clear();
-      ne.profile = null;
-      saveConfig();
-    }
-    return {
-      ok,
-      loggedIn: ok,
-      hasCookie: !!config.cookie,
-      profile: ne.profile,
-      uid: ne.profile ? ne.profile.userId : null,
-    };
-  });
+  ipcMain.handle('auth:setCookie', async (_e, cookieStr) => applyCookieLogin(cookieStr));
 
   ipcMain.handle('auth:clearCookie', () => {
     ne.cookies.clear();
@@ -929,6 +938,115 @@ function registerIpc() {
     config.profile = null;
     saveConfig();
     return { ok: true };
+  });
+
+  // ------------------------------------------------ 网页版登录（拿 6 位验证码）
+  //
+  // 用户 m46953：网页版能收到 6 位验证码，App 侧只能拿到 4 位（位数由服务端按
+  // 风控档位下发，客户端换请求换不来 —— 见 README 里那段结论）。与其继续跟
+  // 服务端掰扯档位，不如把「网页版登录」直接搬进来：开一个真 Chromium 窗口
+  // 加载 music.163.com 的登录页，用户在那儿用 6 位验证码登录，登录态落在
+  // 这个窗口自己的 session 里；登录成功后我们把 Cookie 读出来塞进主实例，
+  // 等价于「用网页版拿 Cookie 再登录」。
+  //
+  // 用独立的 partition，免得和主窗口的 session 互相污染；窗口关掉就清掉。
+  ipcMain.handle('auth:webLogin', async () => {
+    const partition = 'web-login-' + Date.now();
+    const ses = session.fromPartition(partition, { cache: false });
+    const win = new BrowserWindow({
+      width: 460,
+      height: 720,
+      parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+      modal: false,
+      show: false,
+      title: '网页版登录 · 网易云音乐',
+      autoHideMenuBar: true,
+      backgroundColor: '#ffffff',
+      webPreferences: {
+        partition,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        // 登录页要用第三方登录（微信/QQ）时得允许弹窗
+        webSecurity: true,
+      },
+    });
+    win.setMenuBarVisibility(false);
+
+    const done = new Promise((resolve) => {
+      let settled = false;
+      const finish = async (result) => {
+        if (settled) return;
+        settled = true;
+        try { win.destroy(); } catch { /* already gone */ }
+        try { await ses.clearStorageData(); } catch { /* best effort */ }
+        resolve(result);
+      };
+
+      // 每 800ms 看一次 cookie 里有没有 MUSIC_U —— 网页登录成功后它一定会出现。
+      // 比监听某个具体 URL 稳：登录成功后页面可能跳首页、也可能原地刷新。
+      //
+      // 只按 `.music.163.com` 取会漏掉 host-only 的 cookie（不带前导点），所以
+      // 取全部再按域名后缀过滤。
+      const isNeteaseCookie = (c) => /(^|\.)music\.163\.com$/i.test(c.domain || '');
+      const timer = setInterval(async () => {
+        if (win.isDestroyed()) { clearInterval(timer); return finish({ ok: false, cancelled: true }); }
+        let cookies = [];
+        try { cookies = (await ses.cookies.get({})).filter(isNeteaseCookie); } catch { return; }
+        const musicU = cookies.find((c) => c.name === 'MUSIC_U');
+        if (!musicU || !musicU.value) return;
+        clearInterval(timer);
+        const str = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+        finish({ ok: true, cookie: str });
+      }, 800);
+
+      win.on('closed', () => {
+        clearInterval(timer);
+        if (!settled) finish({ ok: false, cancelled: true });
+      });
+      win.webContents.on('did-fail-load', (_e, code, desc) => {
+        // -3 是用户中途取消/跳转，不算失败
+        if (code === -3) return;
+        clearInterval(timer);
+        finish({ ok: false, message: `网页打不开（${desc || code}）` });
+      });
+      // 首页右上角把登录弹窗点开，并在顶部贴一条步骤提示 —— 网页版登录藏在
+      // 「登录 → 选择其他登录模式 → 勾选同意 → 手机号登录/注册」后面，不点开
+      // 用户会以为这个窗口没法用。
+      win.webContents.on('did-finish-load', () => {
+        setTimeout(() => {
+          win.webContents.executeJavaScript(`(function(){
+            try {
+              if (!document.getElementById('nl-hint')) {
+                var d = document.createElement('div');
+                d.id = 'nl-hint';
+                d.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:2147483647;'
+                  + 'background:#c62f2f;color:#fff;font:13px/1.6 system-ui,sans-serif;'
+                  + 'padding:8px 12px;box-shadow:0 2px 8px rgba(0,0,0,.35)';
+                d.textContent = '登录步骤：右上角「登录」→ 选择其他登录模式 → 勾选同意 → '
+                  + '手机号登录/注册 → 收到 6 位验证码后填进去。登录成功本窗口会自动关闭。';
+                document.body.appendChild(d);
+              }
+              var el = document.getElementById('g-topbar-login');
+              if (el) el.click();
+              return true;
+            } catch (e) { return false; }
+          })()`).catch(() => { /* 注入失败不影响登录本身 */ });
+        }, 2500);
+      });
+      win.once('ready-to-show', () => win.show());
+    });
+
+    // 注意：不要用 `https://music.163.com/login?targetUrl=%2F`。那个服务端路由会
+    // 302 到 hash 路由并且**永远等不到 did-finish-load**（实测：element 在 45s 后
+    // 仍拿不到，连 executeJavaScript 都会挂住）。首页才是能正常加载的入口。
+    win.loadURL('https://music.163.com/');
+    return done;
+  });
+
+  // 网页版登录拿到的 Cookie 走这里入库：和「粘贴 Cookie」是同一条校验路径。
+  ipcMain.handle('auth:webLoginApply', async (_e, cookieStr) => {
+    return applyCookieLogin(cookieStr);
   });
 
   ipcMain.handle('config:get', () => ({ ...config, cookie: undefined, hasCookie: !!config.cookie }));

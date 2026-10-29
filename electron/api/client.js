@@ -202,8 +202,12 @@ class NeteaseClient {
    * cookie」；缺少 MUSIC_U 时会退化成未登录。
    *
    * 成功响应里没有 code 字段（直接返回 user 对象），所以 `_parse` 会当作正常。
+   *
+   * @param {boolean} lenient 为 true 时非 200 也把响应体返回。登录要用它：
+   *   501「账号或密码错误」/503「验证码错误」都是**正常业务结果**，得原样看到，
+   *   而默认严格模式会把它们抛成异常、payload 丢掉。
    */
-  async postApp(path, data = {}) {
+  async postApp(path, data = {}, lenient = false) {
     const fields = {
       osver: 'Microsoft-Windows-10-Professional-build-19045-64bit',
       deviceId: 'NeteaseLite',
@@ -232,7 +236,9 @@ class NeteaseClient {
       },
       body: new URLSearchParams(data).toString(),
     });
-    return this._parse(res, path);
+    // 这条没走 `_fetch`，所以 Set-Cookie 得自己收（服务端会回 NMTID）。
+    this._absorb(res);
+    return this._parse(res, path, lenient);
   }
 
   /**

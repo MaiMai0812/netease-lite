@@ -301,6 +301,7 @@
     <div class="login-tabs">
       <button class="login-tab active" data-ltab="qr">扫码登录</button>
       <button class="login-tab" data-ltab="phone">手机号登录</button>
+      <button class="login-tab" data-ltab="web">网页版登录</button>
       <button class="login-tab" data-ltab="cookie">Cookie</button>
     </div>
 
@@ -330,6 +331,12 @@
       </div>
       <button class="btn-primary" id="btnPhoneLogin">登录</button>
       <div class="login-err" id="phoneErr"></div>
+    </div>
+
+    <div class="login-pane" id="paneWeb" hidden>
+      <p class="hint">打开一个网页版网易云窗口，用手机号 + 短信验证码登录（网页版发的是 <b>6 位</b>验证码）。登录成功后会自动把 Cookie 取回来，不用自己翻 F12。</p>
+      <button class="btn-primary" id="btnWebLogin">打开网页版登录</button>
+      <div class="login-err" id="webErr"></div>
     </div>
 
     <div class="login-pane" id="paneCookie" hidden>
