@@ -1008,6 +1008,13 @@ class Netease extends NeteaseClient {
     }, true);
     const d = j.data || {};
     if (!d.qrCode) {
+      // 登录前风控**不签发**二维码：未登入时 getqrcode 一律回 `{"code":"301","message":"un login"}`。
+      // 这时候别只丢一句「二维码获取失败」——服务端随 -462 已经给了可用的 H5 验证页，
+      // 拿它当出口（和安卓端同一套处置，m45394）。
+      const fallback = verify.verifyUrl || buildVerifyUrl(verify);
+      if (fallback) {
+        return { ok: true, qrCode: '', imageUrl: '', verifyUrl: fallback };
+      }
       return { ok: false, code: j.code, message: j.message || j.msg || '二维码获取失败' };
     }
     return {
@@ -1015,12 +1022,7 @@ class Netease extends NeteaseClient {
       qrCode: d.qrCode,
       imageUrl: d.imageUrl || '',
       // 官方 H5 验证页：手机上直接打开也可以（与二维码等价）
-      verifyUrl: 'https://st.music.163.com/encrypt-pages'
-        + `?qrCode=${encodeURIComponent(d.qrCode)}`
-        + `&verifyToken=${encodeURIComponent(verify.verifyToken || '')}`
-        + `&verifyId=${encodeURIComponent(verify.verifyId || '')}`
-        + `&verifyType=${encodeURIComponent(verify.verifyType || '')}`
-        + `&params=${encodeURIComponent(JSON.stringify({ event_id: verify.eventId, sign: verify.sign }))}`,
+      verifyUrl: buildVerifyUrl({ ...verify, qrCode: d.qrCode }),
     };
   }
 
@@ -1038,6 +1040,39 @@ class Netease extends NeteaseClient {
       message: j.message || j.msg || '',
     };
   }
+}
+
+/**
+ * 拼官方 H5 安全验证页地址（`https://st.music.163.com/encrypt-pages?...`）。
+ *
+ * 两种情况都靠它：① 正常换到二维码后，把等价链接一并给出（用户手上只有这一台
+ * 电脑时点开就能验证）；② 登录场景下风控根本不签发二维码（`getqrcode` 回
+ * `301 un login`），这时链接就是唯一出口（m45394）。
+ *
+ * 参数里 `verifyToken` 可能是 JSON `null`，经 `optString` 之类会变成字面量
+ * `"null"` 并骗过非空判断，所以这里统一挡掉。
+ */
+function buildVerifyUrl(verify = {}) {
+  const clean = (v) => {
+    const s = v == null ? '' : String(v);
+    return s === 'null' || s === 'undefined' ? '' : s;
+  };
+  const token = clean(verify.verifyToken);
+  const id = clean(verify.verifyId);
+  const type = clean(verify.verifyType);
+  const params = clean(verify.params) || JSON.stringify({
+    event_id: clean(verify.eventId),
+    sign: clean(verify.sign),
+  });
+  if (!token && !id) return '';
+  const q = [];
+  if (verify.qrCode) q.push(`qrCode=${encodeURIComponent(clean(verify.qrCode))}`);
+  if (token) q.push(`verifyToken=${encodeURIComponent(token)}`);
+  if (id) q.push(`verifyId=${encodeURIComponent(id)}`);
+  if (type) q.push(`verifyType=${encodeURIComponent(type)}`);
+  if (params) q.push(`params=${encodeURIComponent(params)}`);
+  // 服务端 302 到 http:// 的下载页会被拦，统一 https。
+  return 'https://st.music.163.com/encrypt-pages' + (q.length ? '?' + q.join('&') : '');
 }
 
 /**
@@ -1063,6 +1098,8 @@ function followOutcome(e, kind) {
         blockText: d.blockText || '',
         eventId: (d.params && d.params.event_id) || '',
         sign: (d.params && d.params.sign) || '',
+        // 服务端随 -462 直接给的验证页（可能没有）；登录场景下这是唯一出口。
+        verifyUrl: d.url || '',
       },
     };
   }
@@ -1094,6 +1131,8 @@ function loginOutcome(e) {
         blockText: d.blockText || '',
         eventId: (d.params && d.params.event_id) || '',
         sign: (d.params && d.params.sign) || '',
+        // 服务端随 -462 直接给的验证页（可能没有）；登录场景下这是唯一出口。
+        verifyUrl: d.url || '',
       },
     };
   }

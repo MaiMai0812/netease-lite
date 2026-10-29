@@ -2026,6 +2026,16 @@
             urlBtn.hidden = true;
           }
         }
+        // 登录前风控不签发二维码（`getqrcode` 一律回 `301 un login`），这时
+        // `qrCode` 是空的、只有链接可用 —— 别去画一张空码，直接把出口指清楚。
+        if (!r.qrCode) {
+          $('#verifyQrCanvas').hidden = true;
+          $('#verifyQrImg').hidden = true;
+          $('#verifyQrMask').hidden = false;
+          $('#verifyQrMaskText').textContent =
+            '这次没有二维码可扫（登录前风控不签发），请点下面的「在浏览器里打开验证页」完成验证';
+          return;
+        }
         // 优先在本地自己画：`qrCode` 就是二维码的**内容**（一条官方短链），渲染层
         // 本来就有二维码生成器（登录二维码用的就是它）。CDN 那张图带防盗链、联网
         // 环境被判风险时也可能取不到 —— 取不到时用户看到的就是「加载不出二维码」，
