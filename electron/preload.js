@@ -55,10 +55,6 @@ contextBridge.exposeInMainWorld('ne', {
     state: () => ipcRenderer.invoke('auth:state'),
     setCookie: (c) => ipcRenderer.invoke('auth:setCookie', c),
     clearCookie: () => ipcRenderer.invoke('auth:clearCookie'),
-    // 打开一个真 Chromium 窗口去 music.163.com 登录（网页版能收到 6 位验证码），
-    // 登录成功后主进程把 Cookie 读回来，用户不必自己去 F12 里翻。
-    webLogin: () => ipcRenderer.invoke('auth:webLogin'),
-    webLoginApply: (c) => ipcRenderer.invoke('auth:webLoginApply', c),
   },
 
   config: {

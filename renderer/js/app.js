@@ -2127,13 +2127,82 @@
       });
 
       $('#qrRefresh').addEventListener('click', () => this.startQrLogin());
+      $('#altQr').addEventListener('click', () => this.switchLoginTab('qr'));
+      $('#altCookie').addEventListener('click', () => this.switchLoginTab('cookie'));
+
+      // 手机号 + 验证码登录（用户 m47944：回到应用内，不发网页）。
+      //
+      // 「获取验证码」调的是主进程的 `sendCaptcha`，它打的就是**网页端那条接口**
+      // （`/weapi/sms/captcha/sent`，参数 `{cellphone, ctcode}`，与网页登录弹窗
+      // 完全一致），并且会补上网页那套访客指纹 cookie；用户看到的只是普通的一次
+      // 发码，中间没有任何网页。
+      $('#btnSendCaptcha').addEventListener('click', async () => {
+        const phone = $('#phoneInput').value.trim();
+        const cc = $('#phoneCC').value;
+        const err = $('#captchaErr');
+        err.textContent = '';
+        if (!/^\d{6,15}$/.test(phone)) { err.textContent = '请输入正确的手机号'; return; }
+        const btn = $('#btnSendCaptcha');
+        btn.disabled = true;
+        btn.textContent = '发送中…';
+        try {
+          const r = await svc.sendCaptcha(phone, cc);
+          if (r && r.ok) {
+            U.toast('验证码已发送，请查看短信');
+          } else {
+            err.textContent = api.explain({ code: r && r.code, message: (r && r.message) || '发送失败' });
+          }
+          // 服务端「间隔过短 / 操作频繁」时锁成倒计时，别让用户一路狂点。
+          const cool = (r && r.coolDownMs) || 60;
+          let left = Math.max(1, Math.round(cool / 1000));
+          btn.textContent = left + 's 后重发';
+          const timer = setInterval(() => {
+            left -= 1;
+            if (left <= 0) {
+              clearInterval(timer);
+              btn.disabled = false;
+              btn.textContent = '获取验证码';
+            } else {
+              btn.textContent = left + 's 后重发';
+            }
+          }, 1000);
+        } catch (e) {
+          err.textContent = api.explain(e);
+          btn.disabled = false;
+          btn.textContent = '获取验证码';
+        }
+      });
+
+      $('#btnCaptchaLogin').addEventListener('click', async () => {
+        const phone = $('#phoneInput').value.trim();
+        const captcha = $('#captchaInput').value.trim();
+        const cc = $('#phoneCC').value;
+        const err = $('#captchaErr');
+        err.textContent = '';
+        if (!/^\d{6,15}$/.test(phone)) { err.textContent = '请输入正确的手机号'; return; }
+        if (!/^\d{4,8}$/.test(captcha)) { err.textContent = '请输入短信验证码'; return; }
+        const btn = $('#btnCaptchaLogin');
+        btn.disabled = true;
+        btn.textContent = '登录中…';
+        try {
+          const r = await svc.loginCaptcha(phone, captcha, cc);
+          if (r && r.needVerify) {
+            this.openVerify(r.verify, () => $('#btnCaptchaLogin').click(),
+              '网易云要求先确认是本人登录（换设备、短信验证码登录时常见）。用手机上的网易云音乐 App 扫码，或点弹窗里的验证链接，完成后会自动重试登录。',
+              { allowQrLogin: true });
+            err.textContent = '需要安全验证：扫码或点验证链接完成，然后会自动重试登录；拿不到二维码就点弹窗里的「改用扫码登录」。';
+            return;
+          }
+          await this.afterLoginSuccess();
+        } catch (e) {
+          err.textContent = api.explain(e);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '登录';
+        }
+      });
 
       // 手机号 + 密码登录。
-      //
-      // 用户 m47766：原来的「获取验证码 + 短信验证码登录」整块删掉了。应用自己调
-      // `/weapi/sms/captcha/sent` 会被服务端按风控档位下发 4 位码，本机 IP 反复
-      // 请求后更是直接 406「操作频繁」（weapi 与 App 明文共用同一个限频桶），留着
-      // 只会让用户白撞墙；要验证码就走上面的「网页版登录」，由真浏览器完成。
       $('#btnPhoneLogin').addEventListener('click', async () => {
         const phone = $('#phoneInput').value.trim();
         const password = $('#passwordInput').value;
@@ -2166,36 +2235,6 @@
         }
       });
 
-      // 网页版登录（用户 m46953）：网页端能收到 6 位验证码，App 端只能拿到 4 位，
-      // 位数是服务端按风控档位下发的、客户端换请求换不来。与其继续跟服务端掰扯，
-      // 不如开一个真 Chromium 窗口让用户在网页版里登录，登录成功后主进程把
-      // Cookie 读出来，走和「粘贴 Cookie」完全相同的校验入库。
-      $('#btnWebLogin').addEventListener('click', async () => {
-        const err = $('#webErr');
-        err.textContent = '';
-        const btn = $('#btnWebLogin');
-        btn.disabled = true;
-        btn.textContent = '等待网页登录…';
-        try {
-          const r = await global.ne.auth.webLogin();
-          if (!r || !r.ok) {
-            if (r && r.cancelled) { err.textContent = '已取消'; return; }
-            throw new Error((r && r.message) || '网页版登录没有完成');
-          }
-          const st = await global.ne.auth.webLoginApply(r.cookie);
-          if (!st || !st.loggedIn) throw new Error('网页登录成功，但取回的 Cookie 无法通过校验，请重试');
-          await this.applyAuth(st);
-          U.toastOk('登录成功');
-          this.closeLogin();
-          this.go('daily');
-        } catch (e) {
-          err.textContent = api.explain(e);
-        } finally {
-          btn.disabled = false;
-          btn.textContent = '打开网页版登录';
-        }
-      });
-
       $('#btnCookieLogin').addEventListener('click', async () => {
         const raw = $('#cookieInput').value.trim();
         const err = $('#cookieErr');
@@ -2224,10 +2263,14 @@
     },
 
     switchLoginTab(name) {
+      // 用户 m47944：主界面只留「验证码登录 / 密码登录」两个页签，手机号框两者共用；
+      // 扫码与 Cookie 收成底部的两个小链接（功能没删，只是不再占页签）。
+      const phoneMode = name === 'captcha' || name === 'pwd';
       for (const t of $$('.login-tab')) t.classList.toggle('active', t.dataset.ltab === name);
+      $('#phoneRow').hidden = !phoneMode;
+      $('#paneCaptcha').hidden = name !== 'captcha';
+      $('#panePwd').hidden = name !== 'pwd';
       $('#paneQr').hidden = name !== 'qr';
-      $('#panePhone').hidden = name !== 'phone';
-      $('#paneWeb').hidden = name !== 'web';
       $('#paneCookie').hidden = name !== 'cookie';
       if (name === 'qr') this.startQrLogin();
       else this.stopQrPoll();

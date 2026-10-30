@@ -259,14 +259,105 @@ class Netease extends NeteaseClient {
   }
 
   /**
-   * 说明（用户 m47766）：`sendCaptcha` / `loginCaptcha` 已删掉。
+   * 发送短信验证码 —— 用户 m47944 要求回到应用内，但**打的是网页端那条接口**。
    *
-   * 应用自己调 `/weapi/sms/captcha/sent` 会被服务端按风控档位下发 4 位码；本机
-   * 请求多一点之后更是直接 406「操作频繁」（实测 weapi 与 App 明文
-   * interface.music.163.com 共用同一个限频桶，换通道也解不开）。要 6 位验证码就
-   * 走登录弹窗里的「网页版登录」—— 内嵌真浏览器完成登录，再把 Cookie 收回来，
-   * 与原生登录完全等价。
+   * 网页登录弹窗点「获取验证码」时走的就是 `p4C.A6T("captcha-send")`，也就是
+   * `/api/sms/captcha/sent`；首页 `var GEnc = true`，`t8c.bc4q.redefine` 会把它
+   * 自动改写成 `/weapi/sms/captcha/sent` 并做 weapi 加密 —— 和我们这里一模一样，
+   * 参数也只有 `{ cellphone, ctcode }`（网页会把 `isBindPhone` 从 data 里删掉）。
+   *
+   * 所以「位数不一样」不是接口差异，而是服务端把这次请求当成什么会话：我们把
+   * 网页那套指纹补齐（访客 cookie + `os=pc` + csrf_token + 首页 Referer/Origin），
+   * 用户看到的就是一个正常的「输入手机号 → 获取验证码」，中间没有网页。
+   *
+   * 返回 `{ ok, code, message, coolDownMs }`：`coolDownMs > 0` 时界面把按钮锁成
+   * 倒计时（`405 发送验证码间隔过短`、`406 操作频繁` 都用它）。
    */
+  async sendCaptcha(phone, countrycode = '86') {
+    this._ensureOsCookie();
+    this.ensureVisitor();
+    await this.ensureCsrf(true);
+    let j;
+    try {
+      j = await this.post('sms/captcha/sent', { cellphone: String(phone), ctcode: String(countrycode) }, true);
+    } catch (e) {
+      return { ok: false, code: e.code ?? -1, message: e.message || '发送失败', coolDownMs: 0 };
+    }
+    const code = Number(j.code);
+    const msg = j.message || j.msg || '';
+    if (code === 200 && j.data !== false) {
+      return { ok: true, code, message: '已发送', coolDownMs: 60000 };
+    }
+    return {
+      ok: false,
+      code,
+      message: msg || `发送失败（${code}）`,
+      coolDownMs: code === 405 || code === 406 ? 60000 : 0,
+    };
+  }
+
+  /**
+   * 手机号 + 验证码登录（用户 m47944 恢复；发码见 [sendCaptcha]）。
+   *
+   * 和密码登录一样的道理：先走 App 方言（`interface.music.163.com/api/login/cellphone`），
+   * 那条路不会撞网页方言的 `-462` 风控门，而且真的在验码（错码回 `503 验证码错误`）；
+   * 网页方言三路口子只做兜底。
+   */
+  async loginCaptcha(phone, captcha, countrycode = '86') {
+    this._ensureOsCookie();
+    this.ensureVisitor();
+    const body = {
+      phone: String(phone),
+      countrycode: String(countrycode),
+      captcha: String(captcha),
+      rememberLogin: 'true',
+    };
+
+    const app = await this._loginApp(body);
+    if (app.code === 200) {
+      return { code: 200, profile: app.profile || null, bindings: (app.payload && app.payload.bindings) || [] };
+    }
+
+    // 网页方言兜底：网页登录弹窗点「登录」走的是 `/api/w/login/cellphone`
+    //（`mobile-login`），老版本还有 `/api/login/cellphone`（`captcha-login`）与
+    // 单独校验码的 `/sms/captcha/verify`，三个都留着。
+    const webAttempts = [
+      ['/w/login/cellphone', { ...body, type: '1', https: 'true' }],
+      ['/login/cellphone', body],
+      ['/sms/captcha/verify', { cellphone: String(phone), ctcode: String(countrycode), captcha: String(captcha) }],
+    ];
+    let webErr = null;
+    for (const [path, data] of webAttempts) {
+      let j = null;
+      try {
+        j = await this.post(path, data, true);
+      } catch (e) {
+        webErr = { code: e.code, message: e.message || '登录失败', payload: e.payload };
+        continue;
+      }
+      if (Number(j.code) === 200 || this.isLoggedIn) {
+        return { code: 200, profile: j.profile || null, bindings: j.bindings || [] };
+      }
+      webErr = { code: Number(j.code), message: j.message || j.msg || '登录失败', payload: j };
+    }
+
+    if (this._isCredentialError(app.code)) {
+      const err = new Error(app.message);
+      err.code = app.code;
+      err.payload = app.payload;
+      throw err;
+    }
+    if (webErr) {
+      const e = new Error(webErr.message);
+      e.code = webErr.code;
+      e.payload = webErr.payload;
+      return loginOutcome(e);
+    }
+    const err = new Error(app.message);
+    err.code = app.code;
+    err.payload = app.payload;
+    throw err;
+  }
 
   async logout() {
     const r = await this.tryPost('/logout', {});

@@ -120,9 +120,11 @@
     async qrCreate() { return api.raw('qrCreate'); },
     async qrPoll(key) { return api.raw('qrPoll', key); },
     async loginPhone(phone, password, cc) { return api.raw('loginPhone', phone, password, cc); },
-    // 「获取验证码 / 短信验证码登录」已按用户 m47766 移除：服务端按风控档位只给
-    // 4 位码、本机 IP 还会直接 406，发码这条路在应用里走不通。要 6 位验证码请用
-    // 登录弹窗里的「网页版登录」（`ne.auth.webLogin`）。
+    // 验证码登录（用户 m47944 要求回到应用内）：发码与校验都由主进程去打**网页端那条接口**
+    // （`/weapi/sms/captcha/sent` 与 `/login/cellphone`），并补上网页那套访客指纹 cookie，
+    // 所以服务端看到的就是一个正常浏览器会话，用户在界面里完全看不到「网页」这一步。
+    async sendCaptcha(phone, cc) { return api.raw('sendCaptcha', phone, cc); },
+    async loginCaptcha(phone, captcha, cc) { return api.raw('loginCaptcha', phone, captcha, cc); },
     async logout() { await api.raw('logout'); api.invalidate(); },
 
     // ---- 歌单 ----

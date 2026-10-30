@@ -11,6 +11,20 @@
  * rest of the session, exactly like a browser.
  */
 const { weapi } = require('./crypto.js');
+const crypto = require('node:crypto');
+
+/**
+ * 复刻网页 `core.js` 里的 `str_to_ent()`：码点 > 255 的字符写成 `&#十进制;`。
+ * 访客指纹是对这个转义后的串取 md5 的，直接对原文取 md5 得到的是另一个值。
+ */
+function strToEnt(s) {
+  let out = '';
+  for (const ch of String(s)) {
+    const c = ch.codePointAt(0);
+    out += c > 255 ? '&#' + c + ';' : ch;
+  }
+  return out;
+}
 
 const BASE = 'https://music.163.com';
 /** App 方言走这个域名，少数 weapi 下永远失败的接口只在这里正常（见 postApp）。 */
@@ -160,8 +174,61 @@ class NeteaseClient {
     return this.csrf;
   }
 
+  /**
+   * 补一对访客指纹 cookie：`_ntes_nnid` 与 `_ntes_nuid`。
+   *
+   * 用户 m47944：验证码登录要「在应用里直接调网页端的接口」，用户不该感觉到
+   * 中间有网页这一步。网页与 App 打的是同一条 `/weapi/sms/captcha/sent`，真正
+   * 决定服务端给几位的，是它把这次请求当成什么会话；网页会随身带这对指纹，
+   * 而这对 cookie **完全是客户端生成的**（首页首访、带 jar 二次访都没有任何
+   * `Set-Cookie`），算法就在 `core.js` 的 `fetch_visitor_hash()`：
+   *
+   *   md5(str_to_ent(时间戳 + random + location + referrer
+   *                  + screen.width + screen.height + navigator.userAgent
+   *                  + document.cookie + body.clientWidth + ':' + clientHeight))
+   *
+   * 写回时 `_ntes_nnid` 是 `hash,时间戳`，`_ntes_nuid` 就是 hash 本身。已经
+   * 有就原样留着 —— 每次重新生成等于每次都是新访客，风控反而更差。
+   */
+  ensureVisitor() {
+    const uid = this.cookies.get('_ntes_nuid');
+    if (uid && this.cookies.has('_ntes_nnid')) return uid;
+    const now = Date.now();
+    const seed = [
+      now,
+      Math.random(),
+      BASE + '/',
+      '',
+      1920, 1080,
+      UA,
+      this.getCookieString(),
+      '1920:969',
+    ].join('');
+    const hash = crypto.createHash('md5').update(strToEnt(seed)).digest('hex');
+    this.cookies.set('_ntes_nnid', `${hash},${now}`);
+    this.cookies.set('_ntes_nuid', hash);
+    return hash;
+  }
+
+  /** 把持久化下来的访客指纹灌回 jar（避免每次启动都变成「新访客」）。 */
+  setVisitor(nnid, nuid) {
+    if (nnid) this.cookies.set('_ntes_nnid', String(nnid));
+    if (nuid) this.cookies.set('_ntes_nuid', String(nuid));
+  }
+
+  /** 导出访客指纹，交给上层持久化。 */
+  getVisitor() {
+    return {
+      nnid: this.cookies.get('_ntes_nnid') || '',
+      nuid: this.cookies.get('_ntes_nuid') || '',
+    };
+  }
+
   /** Encrypted POST against /weapi/. */
   async post(path, data = {}, lenient = false) {
+    // 网页端每个请求都带着访客指纹与 csrf；补上，让服务端把我们当浏览器会话
+    // （用户 m47944：验证码登录要在应用里走网页那条路，就得先把指纹对齐）。
+    this.ensureVisitor();
     // 写操作（收藏歌单、建歌单等）要求 csrf_token，缺了就 403 "illegal request!"。
     if (!this.csrf && this.isLoggedIn) await this.ensureCsrf();
     const url = `${BASE}/weapi/${path.replace(/^\/?weapi\//, '').replace(/^\//, '')}?csrf_token=${this.csrf}`;
