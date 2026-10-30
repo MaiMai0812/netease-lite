@@ -847,7 +847,9 @@ function endMiniDrag() {
 
 /** Every renderer call lands here; method names map 1:1 onto Netease methods. */
 const ALLOWED = new Set([
-  'account', 'qrCreate', 'qrPoll', 'loginPhone', 'sendCaptcha', 'loginCaptcha', 'logout',
+  // 用户 m47766：'sendCaptcha' / 'loginCaptcha' 已从白名单移除（连同接口层一起删了）。
+  // 需要 6 位验证码的场景走 'auth:webLogin'：内嵌真浏览器登录，成功后取回 Cookie。
+  'account', 'qrCreate', 'qrPoll', 'loginPhone', 'logout',
   'userPlaylists', 'playlistDetail', 'playlistTracks', 'dailyRecommend', 'recommendPlaylists',
   // songUrlV1 与 songUrl 是同一个操作的两个方言（v1 多一个 encodeType 参数，
   // 能指定拿 mp3 还是 flac）。下载队列在主进程里直接用它，渲染层要它是因为
@@ -870,7 +872,7 @@ function registerIpc() {
     try {
       const result = await ne[method](...args);
       // A login can change the cookie jar; persist it.
-      if (method === 'loginPhone' || method === 'loginCaptcha' || method === 'qrPoll' || method === 'logout') {
+      if (method === 'loginPhone' || method === 'qrPoll' || method === 'logout') {
         config.cookie = ne.isLoggedIn ? ne.exportCookie() : '';
         saveConfig();
       }

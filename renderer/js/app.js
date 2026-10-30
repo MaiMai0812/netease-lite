@@ -2128,46 +2128,25 @@
 
       $('#qrRefresh').addEventListener('click', () => this.startQrLogin());
 
-      $('#btnSendCaptcha').addEventListener('click', async () => {
-        const phone = $('#phoneInput').value.trim();
-        const cc = $('#phoneCC').value;
-        const err = $('#phoneErr');
-        err.textContent = '';
-        if (!/^\d{6,15}$/.test(phone)) { err.textContent = '请输入正确的手机号'; return; }
-        const btn = $('#btnSendCaptcha');
-        btn.disabled = true;
-        try {
-          await svc.sendCaptcha(phone, cc);
-          U.toastOk('验证码已发送');
-          let left = 60;
-          btn.textContent = `${left}s`;
-          const t = setInterval(() => {
-            left--;
-            if (left <= 0) { clearInterval(t); btn.disabled = false; btn.textContent = '获取验证码'; }
-            else btn.textContent = `${left}s`;
-          }, 1000);
-        } catch (e) {
-          btn.disabled = false;
-          err.textContent = api.explain(e);
-        }
-      });
-
+      // 手机号 + 密码登录。
+      //
+      // 用户 m47766：原来的「获取验证码 + 短信验证码登录」整块删掉了。应用自己调
+      // `/weapi/sms/captcha/sent` 会被服务端按风控档位下发 4 位码，本机 IP 反复
+      // 请求后更是直接 406「操作频繁」（weapi 与 App 明文共用同一个限频桶），留着
+      // 只会让用户白撞墙；要验证码就走上面的「网页版登录」，由真浏览器完成。
       $('#btnPhoneLogin').addEventListener('click', async () => {
         const phone = $('#phoneInput').value.trim();
         const password = $('#passwordInput').value;
-        const captcha = $('#captchaInput').value.trim();
         const cc = $('#phoneCC').value;
         const err = $('#phoneErr');
         err.textContent = '';
         if (!/^\d{6,15}$/.test(phone)) { err.textContent = '请输入正确的手机号'; return; }
-        if (!password && !captcha) { err.textContent = '请输入密码或短信验证码'; return; }
+        if (!password) { err.textContent = '请输入密码'; return; }
         const btn = $('#btnPhoneLogin');
         btn.disabled = true;
         btn.textContent = '登录中…';
         try {
-          const r = captcha
-            ? await svc.loginCaptcha(phone, captcha, cc)
-            : await svc.loginPhone(phone, password, cc);
+          const r = await svc.loginPhone(phone, password, cc);
           if (r && r.needVerify) {
             // -462：网易云要求先做账号级安全验证（换设备登录、短信验证码登录最常见）。
             // 桌面端对「关注」早就会弹二维码，登录这条路原来只丢一句

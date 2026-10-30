@@ -120,8 +120,9 @@
     async qrCreate() { return api.raw('qrCreate'); },
     async qrPoll(key) { return api.raw('qrPoll', key); },
     async loginPhone(phone, password, cc) { return api.raw('loginPhone', phone, password, cc); },
-    async sendCaptcha(phone, cc) { return api.raw('sendCaptcha', phone, cc); },
-    async loginCaptcha(phone, code, cc) { return api.raw('loginCaptcha', phone, code, cc); },
+    // 「获取验证码 / 短信验证码登录」已按用户 m47766 移除：服务端按风控档位只给
+    // 4 位码、本机 IP 还会直接 406，发码这条路在应用里走不通。要 6 位验证码请用
+    // 登录弹窗里的「网页版登录」（`ne.auth.webLogin`）。
     async logout() { await api.raw('logout'); api.invalidate(); },
 
     // ---- 歌单 ----

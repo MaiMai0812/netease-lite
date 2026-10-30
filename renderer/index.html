@@ -299,13 +299,19 @@
     </div>
 
     <div class="login-tabs">
-      <button class="login-tab active" data-ltab="qr">扫码登录</button>
+      <button class="login-tab active" data-ltab="web">网页版登录</button>
+      <button class="login-tab" data-ltab="qr">扫码登录</button>
       <button class="login-tab" data-ltab="phone">手机号登录</button>
-      <button class="login-tab" data-ltab="web">网页版登录</button>
       <button class="login-tab" data-ltab="cookie">Cookie</button>
     </div>
 
-    <div class="login-pane" id="paneQr">
+    <div class="login-pane" id="paneWeb">
+      <p class="hint">打开一个网页版网易云窗口，用手机号 + 短信验证码登录（网页版发的是 <b>6 位</b>验证码）。登录成功后会自动把 Cookie 取回来，不用自己翻 F12。</p>
+      <button class="btn-primary" id="btnWebLogin">打开网页版登录</button>
+      <div class="login-err" id="webErr"></div>
+    </div>
+
+    <div class="login-pane" id="paneQr" hidden>
       <div class="qr-wrap">
         <canvas id="qrCanvas" width="200" height="200"></canvas>
         <div class="qr-mask" id="qrMask"><div class="qr-mask-inner" id="qrMaskText">二维码加载中…</div></div>
@@ -323,20 +329,11 @@
         <input id="phoneInput" class="text-input" type="tel" placeholder="手机号" maxlength="20">
       </div>
       <div class="field-row">
-        <input id="captchaInput" class="text-input" type="text" placeholder="短信验证码" maxlength="8">
-        <button class="btn-side" id="btnSendCaptcha">获取验证码</button>
-      </div>
-      <div class="field-row">
-        <input id="passwordInput" class="text-input" type="password" placeholder="密码（与验证码二选一）">
+        <input id="passwordInput" class="text-input" type="password" placeholder="密码">
       </div>
       <button class="btn-primary" id="btnPhoneLogin">登录</button>
+      <p class="hint">要发短信验证码就用上面的「网页版登录」—— 应用自己调发码接口容易被风控压成 4 位、甚至直接提示操作频繁。</p>
       <div class="login-err" id="phoneErr"></div>
-    </div>
-
-    <div class="login-pane" id="paneWeb" hidden>
-      <p class="hint">打开一个网页版网易云窗口，用手机号 + 短信验证码登录（网页版发的是 <b>6 位</b>验证码）。登录成功后会自动把 Cookie 取回来，不用自己翻 F12。</p>
-      <button class="btn-primary" id="btnWebLogin">打开网页版登录</button>
-      <div class="login-err" id="webErr"></div>
     </div>
 
     <div class="login-pane" id="paneCookie" hidden>
