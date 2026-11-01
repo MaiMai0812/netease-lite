@@ -1925,6 +1925,9 @@
     // ============================================================
     openLogin() {
       $('#loginModal').hidden = false;
+      // 「获取验证码」的 30 秒冷却跟着弹窗走：重新打开时别接着上次的倒计时，
+      // 否则用户会看到一颗写着「12s 后重发」却从没在这个会话里点过的按钮。
+      if (this._stopWebCool) this._stopWebCool();
       const active = $('.login-tab.active');
       const tab = active ? active.dataset.ltab : 'qr';
       this.switchLoginTab(tab);
@@ -1932,6 +1935,7 @@
 
     closeLogin() {
       $('#loginModal').hidden = true;
+      if (this._stopWebCool) this._stopWebCool();
       this.stopQrPoll();
     },
 
@@ -2130,12 +2134,70 @@
       $('#altQr').addEventListener('click', () => this.switchLoginTab('qr'));
       $('#altCookie').addEventListener('click', () => this.switchLoginTab('cookie'));
 
+      // ---- 网页登录（用户 m51012：直接把网页端登录页搬进软件）----
+      //
+      // 不再试图用客户端复刻那次请求：4 位码通道（客户端自己发）额度小、
+      // 动不动 406；网页登录页走的是 6 位通道，发码前会先跑易盾人机验证，
+      // 滑块就在这里让用户自己拖 —— 我们不绕、也不伪造。
+      $('#btnWebLogin').addEventListener('click', async () => {
+        const err = $('#webErr');
+        err.textContent = '';
+        try {
+          await global.ne.auth.webLoginOpen();
+        } catch (e) {
+          err.textContent = '打不开登录窗口：' + (e && e.message ? e.message : e);
+        }
+      });
+
+      $('#btnWebLoginDone').addEventListener('click', async () => {
+        const err = $('#webErr');
+        err.textContent = '';
+        try {
+          const r = await global.ne.auth.webLoginConfirm();
+          if (!r || !r.ok) {
+            err.textContent = (r && r.message) || '还没检测到登录态';
+          }
+        } catch (e) {
+          err.textContent = '检测失败：' + (e && e.message ? e.message : e);
+        }
+      });
+
+      $('#btnWebLoginReset').addEventListener('click', async () => {
+        $('#webErr').textContent = '';
+        try {
+          await global.ne.auth.webLoginReset();
+        } catch (e) {
+          $('#webErr').textContent = '重来失败：' + (e && e.message ? e.message : e);
+        }
+      });
+
+      // ---- 驱动登录（B 方案）：官方页面在后台跑，界面我们画 ----
+      //
+      // 官方页面在隐藏窗口里加载，我们用 CDP 的 isolated world 读写它的 DOM：
+      // 手机号、验证码、获取验证码、登录都是真点到官方控件上 —— 所以走的
+      // 是网页那条 6 位验证码通道，而不是客户端自己的 4 位降级通道。
+      //
+      // 滑块（易盾）也画在我们这儿：UI 拿到它在官方页面里的矩形，叠一层
+      // 透传区，用户的拖动被转成隐藏窗口里的真实鼠标事件。
+      this.initDriveLogin();
+
+      // 主进程在网页窗口里检测到 MUSIC_U 并校验通过后会推这个事件。
+      if (global.ne?.auth?.onWebLoginResult) {
+        global.ne.auth.onWebLoginResult(async (r) => {
+          if (r && r.ok) {
+            await this.afterLoginSuccess();
+          } else {
+            $('#webErr').textContent = (r && r.message) || '登录没成功，请再试一次';
+          }
+        });
+      }
+
       // 手机号 + 验证码登录（用户 m47944：回到应用内，不发网页）。
       //
-      // 「获取验证码」调的是主进程的 `sendCaptcha`，它打的就是**网页端那条接口**
-      // （`/weapi/sms/captcha/sent`，参数 `{cellphone, ctcode}`，与网页登录弹窗
-      // 完全一致），并且会补上网页那套访客指纹 cookie；用户看到的只是普通的一次
-      // 发码，中间没有任何网页。
+      // 「获取验证码」调的是主进程的 `sendCaptcha`：它**由隐藏的浏览器窗口在
+      // music.163.com 的页面里、用网页自己那行 JS 发**（`electron/web-session.js`）。
+      // 注意这条路仍然是客户端发码，服务端可能给 4 位码并更容易撞 `406`；
+      // 要 6 位码 + 人机验证请用上面的「网页登录」页签。
       $('#btnSendCaptcha').addEventListener('click', async () => {
         const phone = $('#phoneInput').value.trim();
         const cc = $('#phoneCC').value;
@@ -2148,7 +2210,7 @@
         try {
           const r = await svc.sendCaptcha(phone, cc);
           if (r && r.ok) {
-            U.toast('验证码已发送，请查看短信');
+            U.toast('验证码已发送');
           } else {
             err.textContent = api.explain({ code: r && r.code, message: (r && r.message) || '发送失败' });
           }
@@ -2263,17 +2325,329 @@
     },
 
     switchLoginTab(name) {
-      // 用户 m47944：主界面只留「验证码登录 / 密码登录」两个页签，手机号框两者共用；
-      // 扫码与 Cookie 收成底部的两个小链接（功能没删，只是不再占页签）。
+      // 用户 m52118：页签固定成「验证码登录 / 备用通道 / 密码登录」三条。
+      //   web     = 官方网页那条 6 位通道（默认，后台跑官方登录页）
+      //   captcha = 客户端自己发码的老通道（4 位、额度小），挪到「备用通道」
+      //   pwd     = 密码登录
+      // 手机号框只给备用通道和密码登录共用 —— 验证码登录页签自己带一个。
       const phoneMode = name === 'captcha' || name === 'pwd';
       for (const t of $$('.login-tab')) t.classList.toggle('active', t.dataset.ltab === name);
       $('#phoneRow').hidden = !phoneMode;
       $('#paneCaptcha').hidden = name !== 'captcha';
       $('#panePwd').hidden = name !== 'pwd';
+      $('#paneWeb').hidden = name !== 'web';
       $('#paneQr').hidden = name !== 'qr';
       $('#paneCookie').hidden = name !== 'cookie';
       if (name === 'qr') this.startQrLogin();
       else this.stopQrPoll();
+      // 切走网页登录页签时把那个窗口也关掉，别留一个孤儿窗口在后台。
+      if (name !== 'web') {
+        if (global.ne?.auth?.webLoginClose) global.ne.auth.webLoginClose().catch(() => {});
+        if (global.ne?.auth?.driveClose) global.ne.auth.driveClose().catch(() => {});
+        // 关键：窗口关了，缓存的「已经就绪」必须一起作废。
+        //
+        // 用户 m13804 报的「点获取验证码卡很久，最后说官方页面没找到手机号输入框」
+        // 就有这一条：切去备用通道再切回来时，`openDrive()` 直接返回上一次那个
+        // 已 resolve 的 promise（里面写着 ok:true），于是我们对着一个**已经被关掉**
+        // 的窗口填手机号 —— 填不进去，界面只能报「没找到手机号输入框」。
+        this._driveReady = null;
+      } else if (global.ne?.auth?.driveOpen) {
+        // 进这个页签就把驱动窗口准备好（后台加载官方页面，约 10 秒）
+        this.openDrive().catch(() => {});
+      }
+    },
+
+    // ---- 驱动登录（B 方案）----
+    //
+    // 官方登录页在隐藏窗口里跑，这里画的是它表单的镜像：每次操作后向驱动要一次
+    // probe，用「官方页面现在长什么样」决定我们的界面该显示什么。
+    //
+    // 用户 m52118：登录页上**不放任何提示文字**。加载/发送/验证这些过程状态一律走
+    // 右下角的 toast（U.toast），页面上只留输入框、按钮和红色报错行。
+    async openDrive() {
+      const err = $('#webErr');
+      if (this._driveReady) return this._driveReady;
+      err.textContent = '';
+      this._driveReady = (async () => {
+        const r = await global.ne.auth.driveOpen();
+        if (!r || !r.ok) {
+          this._driveReady = null;
+          const why = (r && r.message) || '官方登录页没打开';
+          // 代理 / DNS / 断网都长这样：报清楚，别让用户以为是自己网速慢。
+          err.textContent = /打不开|ERR_|timeout|超时/i.test(why)
+            ? '官方登录页打不开（' + why + '）。检查一下系统代理或网络后重试。'
+            : '加载失败：' + why;
+          return null;
+        }
+        return r;
+      })();
+      return this._driveReady;
+    },
+
+    initDriveLogin() {
+      const err = () => $('#webErr');
+      // 用户 m52118：登录页不显示任何提示文字，过程状态全部走 toast。
+      const hint = (text) => { if (text) U.toast(text); };
+      const busy = (on, text) => {
+        const b = $('#webDoLogin');
+        if (b) { b.disabled = on; b.textContent = on ? (text || '处理中…') : '登录'; }
+      };
+
+      // 用户 m06576 第③点：点完「获取验证码」没有进冷却，按钮马上又能点。
+      // 官方页面上那颗按钮自己会变成「N秒后重发」，但我们界面上这颗得自己管——
+      // 30 秒内再点，官方那边只会把请求吞掉，用户看到的却是「发送中…」转一圈又变回来。
+      let coolTimer = null;
+      let coolLeft = 0;
+      const stopCool = () => {
+        if (coolTimer) { clearInterval(coolTimer); coolTimer = null; }
+        coolLeft = 0;
+        const b = $('#webSend');
+        if (b) { b.disabled = false; b.textContent = '获取验证码'; }
+      };
+      const startCool = (sec) => {
+        const b = $('#webSend');
+        if (!b) return;
+        if (coolTimer) clearInterval(coolTimer);
+        coolLeft = sec || 30;
+        b.disabled = true;
+        b.textContent = coolLeft + 's 后重发';
+        coolTimer = setInterval(() => {
+          coolLeft -= 1;
+          if (coolLeft <= 0) { stopCool(); return; }
+          b.textContent = coolLeft + 's 后重发';
+        }, 1000);
+      };
+      this._startWebCool = startCool;
+      this._stopWebCool = stopCool;
+
+      // 获取验证码
+      $('#webSend').addEventListener('click', async () => {
+        err().textContent = '';
+        if (coolLeft > 0) return;
+        const cc = String(($('#webCC') && $('#webCC').value) || '86');
+        const phone = ($('#webPhone').value || '').trim().replace(/[^\d]/g, '');
+        // +86 是 11 位手机号；港澳台/海外号段长度不固定，只做宽松校验。
+        const okPhone = cc === '86' ? /^1\d{10}$/.test(phone) : /^\d{6,15}$/.test(phone);
+        if (!okPhone) {
+          err().textContent = cc === '86' ? '请先填 11 位手机号' : '请填完整手机号';
+          return;
+        }
+        const btn = $('#webSend');
+        btn.disabled = true;
+        // 按钮上直接写当前阶段，而不是一直「发送中…」——
+        // 用户 m13804 报的就是「卡发送中很久」，其实前几秒是在开页面，不是发码。
+        btn.textContent = '准备中…';
+        let sent = false;
+        try {
+          // 冷启动第一次点要先开官方页面。这一步现在是 2~3 秒（旧版十几秒），
+          // 但仍然不该让界面看起来像卡死 —— 按钮 + toast 都说清在干什么。
+          if (!this._driveReady) hint('正在打开官方登录页…');
+          // openDrive 失败时自己已经把原因写进 #webErr 了，别再拿一句
+          // 「没找到手机号输入框」把它盖掉（用户会以为是页面改版）。
+          if (!(await this.openDrive())) return;
+          btn.textContent = '填手机号…';
+          const f = await global.ne.auth.driveFillPhone(phone, cc);
+          if (!f || !f.ok) {
+            // 主进程已经自愈过一次（重认 frame / 重开窗口）才回这里，所以到这一步
+            // 是真的填不进去。带上主进程给的原因（如果有），别只丢一句笼统的话。
+            err().textContent = (f && f.message)
+              ? '官方页面没准备好：' + f.message
+              : '官方页面没找到手机号输入框';
+            return;
+          }
+          if (f.country && f.country.ok === false) {
+            // 区号没切成：说出来，别让用户以为短信发丢了
+            err().textContent = '官方页面没切到 +' + cc + '，请重试或换 +86';
+            return;
+          }
+          btn.textContent = '发送中…';
+          const s = await global.ne.auth.driveSendCode();
+          if (s && s.captcha && s.captcha.w) {
+            hint('官方要求人机验证，请拖动滑块');
+            this.showCaptchaOverlay(s.captcha);
+          } else if (s && s.fallback) {
+            // 风控没直接发码，把官方表单换成了「自己发短信验证」那一屏：
+            // 那一屏没有验证码框，码不会到，必须说清楚，否则用户一直等。
+            sent = true;
+            hint('网易云要你自己发一条短信验证，请看官方页面上的提示');
+          } else if (s && s.send && s.send.ok === false) {
+            // 连「获取验证码」按钮都没找到：页面已经不在发码那一屏上，
+            // 这时候说「已发送」是骗人，说清原因比什么都强。
+            err().textContent = '官方页面不在发码状态（可能已切到别的登录方式），请再点一次';
+          } else {
+            sent = true;
+            hint('验证码已发送');
+          }
+        } catch (e) {
+          err().textContent = '发送失败：' + (e && e.message ? e.message : e);
+        } finally {
+          if (sent) startCool(30);
+          else { btn.disabled = false; btn.textContent = '获取验证码'; }
+        }
+      });
+
+      // 登录
+      $('#webDoLogin').addEventListener('click', async () => {
+        err().textContent = '';
+        const code = ($('#webCode').value || '').trim();
+        if (!/^\d{4,8}$/.test(code)) {
+          err().textContent = '请填手机收到的验证码';
+          return;
+        }
+        busy(true, '登录中…');
+        try {
+          if (!(await this.openDrive())) return;
+          // 验证码框在表单 frame 里；没进表单就先点进去（和发码同一条自愈路径）。
+          const f = await global.ne.auth.driveFillCode(code);
+          if (!f || !f.ok) {
+            // 填不进去多半是风控把页面切成了「自己发短信验证」那一屏（没有验证码框）。
+            const p = (f && f.probe) || {};
+            if (p.smsFallback) {
+              hint('网易云要你自己发一条短信验证，请看官方页面上的提示');
+            } else {
+              err().textContent = '官方页面没找到验证码输入框';
+            }
+            return;
+          }
+          const r = await global.ne.auth.driveLogin();
+          const p = (r && r.probe) || {};
+          const txt = String(p.text || '');
+          // URS 表单自己的校验文案是「请输入正确的短信验证码」（实测点「登录」后
+          // 正文从 `+86获取验证码登录` 变成 `+86 获取验证码 请输入正确的短信验证码 登录`），
+          // 只认「验证码错误」会让填错码时界面一声不吭。
+          if (/请输入正确的短信验证码|验证码错误|验证码不正确|验证码已失效|验证码有误/.test(txt)) {
+            err().textContent = '验证码错误，请重新获取';
+          } else if (r && r.captcha && r.captcha.w) {
+            hint('需要人机验证，请拖动滑块');
+            this.showCaptchaOverlay(r.captcha);
+          } else {
+            hint('已提交，正在确认登录态…');
+          }
+        } catch (e) {
+          err().textContent = '登录失败：' + (e && e.message ? e.message : e);
+        } finally {
+          busy(false);
+        }
+      });
+
+      // 回车直接提交
+      $('#webCode').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') $('#webDoLogin').click();
+      });
+      $('#webPhone').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') $('#webSend').click();
+      });
+    },
+
+    /**
+     * 把官方页面里的滑块区「搬」到我们界面上。
+     *
+     * 做两件事：
+     *   ① 用 `driveCaptchaShot` 把易盾那块区域的**真实画面**截下来当背景 ——
+     *      用户看到的就是官方那张拼图/滑轨，而不是我们画的占位框；
+     *   ② 在上面叠一层透明区，鼠标按下/移动/松开原样转成隐藏窗口里的真实
+     *      鼠标事件（易盾只认 `isTrusted`，合成事件一律判失败）。
+     *
+     * 坐标注意：`capturePage(rect)` 的 rect 是窗口 DIP 坐标，返回的图是设备像素
+     * （DPR=2 时是两倍大）。这里把图按 `box.w × box.h` 的 CSS 尺寸铺开，于是
+     * 「图上的位置」和「窗口坐标」就是 1:1 的，指针换算不用再乘 DPR。
+     */
+    showCaptchaOverlay(box) {
+      if (!box || !box.w || !box.h) return;
+      let ov = $('#driveCaptcha');
+      if (!ov) {
+        ov = document.createElement('div');
+        ov.id = 'driveCaptcha';
+        ov.style.cssText = [
+          'position:fixed', 'z-index:9999', 'cursor:grab',
+          'border:1px solid rgba(236,65,65,.55)', 'border-radius:8px',
+          'box-shadow:0 12px 40px rgba(0,0,0,.45)',
+          'background:#fff center/100% 100% no-repeat',
+          'touch-action:none', 'user-select:none',
+        ].join(';');
+        document.body.appendChild(ov);
+
+        const boxNow = () => ov._box || { x: 0, y: 0 };
+        const send = (type, e) => {
+          const r = ov.getBoundingClientRect();
+          const b = boxNow();
+          // 图按 box.w×box.h 铺开，所以像素差直接就是窗口坐标差
+          global.ne.auth.drivePointer({
+            type,
+            x: Math.round(b.x + (e.clientX - r.left)),
+            y: Math.round(b.y + (e.clientY - r.top)),
+          }).catch(() => {});
+        };
+        let down = false;
+        ov.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          down = true; ov.style.cursor = 'grabbing'; send('down', e);
+        });
+        ov.addEventListener('mousemove', (e) => { if (down) send('move', e); });
+        const up = (e) => {
+          if (!down) return;
+          down = false; ov.style.cursor = 'grab'; send('up', e);
+          // 松手之后易盾会自己校验：过了就继续发短信，没过就换一张图重来。
+          // 所以这里等一会儿再问一次驱动「滑块还在不在」。
+          setTimeout(() => { this.afterCaptchaDrag(); }, 1500);
+        };
+        ov.addEventListener('mouseup', up);
+        window.addEventListener('mouseup', up);
+        ov.addEventListener('mouseleave', () => { ov.style.cursor = 'grab'; });
+      }
+
+      ov._box = box;
+      ov.style.left = '50%';
+      ov.style.transform = 'translateX(-50%)';
+      ov.style.top = '50%';
+      ov.style.marginTop = Math.round(-box.h / 2) + 'px';
+      ov.style.width = Math.max(120, box.w) + 'px';
+      ov.style.height = Math.max(60, box.h) + 'px';
+      ov.hidden = false;
+
+      // 真实画面当背景（拿不到就退回纯色框，拖动依然可用）
+      global.ne.auth.driveCaptchaShot(box).then((s) => {
+        if (s && s.ok && s.dataUrl) {
+          ov.style.backgroundImage = 'url("' + s.dataUrl + '")';
+        } else {
+          ov.style.backgroundImage = 'none';
+          ov.style.background = 'rgba(255,255,255,.96)';
+        }
+      }).catch(() => {});
+    },
+
+    hideCaptchaOverlay() {
+      const ov = $('#driveCaptcha');
+      if (ov) { ov.hidden = true; ov.style.backgroundImage = 'none'; }
+    },
+
+    /**
+     * 用户拖完滑块之后问一次驱动：滑块还在吗？
+     *
+     * 易盾的流程是「拖完 → 服务端判 → 过了就把验证票据塞进表单、继续原来的动作」。
+     * 所以松手后等 1.5 秒再看：
+     *   - 滑块没了 → 验证通过，刷新一次提示（发码/登录由原来的动作继续）
+     *   - 滑块还在（换了张图）→ 没过，把新图换上去让用户再拖一次
+     */
+    async afterCaptchaDrag() {
+      try {
+        const c = await global.ne.auth.driveCaptcha();
+        if (c && c.captcha && c.captcha.w) {
+          U.toast('这次没通过，换了一张图，再拖一次');
+          this.showCaptchaOverlay(c.captcha);
+        } else {
+          this.hideCaptchaOverlay();
+          U.toast('验证通过，正在继续…');
+          // 滑块拖过之后官方页面才会真的把短信发出去 —— 这时才该进 30 秒冷却。
+          try {
+            const p = await global.ne.auth.driveProbe();
+            const txt = String((p && p.text) || '') + ' ' + String((p && p.sendText) || '');
+            if (/秒后重发|重新获取|切换手机号|请发送短信进行验证|扫码快速发送/.test(txt)) {
+              if (this._startWebCool) this._startWebCool(30);
+            }
+          } catch { /* ignore */ }
+        }
+      } catch { /* ignore */ }
     },
 
     // ---- 二维码登录 ----

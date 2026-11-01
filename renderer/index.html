@@ -298,13 +298,18 @@
       <p>登录后可查看我的歌单、每日推荐，并支持收藏歌曲</p>
     </div>
 
+    <!-- 用户 m52118：
+         「验证码登录」= 官方网页那条 6 位验证码通道（后台跑官方登录页）；
+         「备用通道」= 客户端自己发码的老通道（4 位、额度小），只在主通道不可用时用；
+         「密码登录」不变。 -->
     <div class="login-tabs">
-      <button class="login-tab active" data-ltab="captcha">验证码登录</button>
+      <button class="login-tab active" data-ltab="web">验证码登录</button>
+      <button class="login-tab" data-ltab="captcha">备用通道</button>
       <button class="login-tab" data-ltab="pwd">密码登录</button>
     </div>
 
-    <!-- 两种方式共用手机号输入（用户 m47944：登录页只留这两种） -->
-    <div class="field-row" id="phoneRow">
+    <!-- 备用通道与密码登录共用手机号输入 -->
+    <div class="field-row" id="phoneRow" hidden>
       <select id="phoneCC" class="cc-select">
         <option value="86">+86</option><option value="852">+852</option><option value="853">+853</option>
         <option value="886">+886</option><option value="1">+1</option><option value="81">+81</option>
@@ -312,11 +317,14 @@
       <input id="phoneInput" class="text-input" type="tel" placeholder="手机号" maxlength="20">
     </div>
 
-    <div class="login-pane" id="paneCaptcha">
+    <!-- 备用通道：客户端自己发码的老通道（4 位、额度小）。
+         用户 m52118：只在验证码框下方留一行说明，其余提示文字一律不要。 -->
+    <div class="login-pane" id="paneCaptcha" hidden>
       <div class="field-row">
-        <input id="captchaInput" class="text-input" type="text" inputmode="numeric" placeholder="短信验证码" maxlength="6" autocomplete="one-time-code">
+        <input id="captchaInput" class="text-input" type="text" inputmode="numeric" placeholder="短信验证码" maxlength="8" autocomplete="one-time-code">
         <button class="btn-side" id="btnSendCaptcha">获取验证码</button>
       </div>
+      <p class="hint" id="captchaTip" style="margin-top:8px">该登录方式需要本机最近在浏览器或官方APP中登录过一次</p>
       <button class="btn-primary" id="btnCaptchaLogin">登录</button>
       <div class="login-err" id="captchaErr"></div>
     </div>
@@ -327,6 +335,38 @@
       </div>
       <button class="btn-primary" id="btnPhoneLogin">登录</button>
       <div class="login-err" id="phoneErr"></div>
+    </div>
+
+    <!-- 验证码登录：直接把网易云官方登录页搬进软件（用户 m51012 / m52118）。
+         4 位码那条通道是客户端降级用的，额度小、动不动就 406；网页登录页走的是
+         6 位通道，发码前会先跑易盾人机验证 —— 滑块就在这里由用户自己拖。
+         这就是登录页的默认入口，所以不再挂任何说明文字。 -->
+    <div class="login-pane" id="paneWeb">
+      <div class="field-row">
+        <select id="webCC" class="cc-select">
+          <option value="86">+86</option><option value="852">+852</option><option value="853">+853</option>
+          <option value="886">+886</option><option value="1">+1</option><option value="81">+81</option>
+        </select>
+        <input id="webPhone" class="text-input" type="tel" placeholder="手机号" autocomplete="tel" />
+      </div>
+      <div class="field-row" style="margin-top:8px">
+        <input id="webCode" class="text-input" type="text" inputmode="numeric" placeholder="短信验证码" autocomplete="one-time-code" />
+        <button class="btn-side" id="webSend" style="flex:0 0 auto">获取验证码</button>
+      </div>
+      <button class="btn-primary" id="webDoLogin" style="margin-top:10px">登录</button>
+
+      <div class="login-err" id="webErr"></div>
+
+      <details style="margin-top:12px">
+        <summary class="hint" style="cursor:pointer">高级：打开官方页面 / 手动完成</summary>
+        <div class="field-row" style="margin-top:8px">
+          <button class="btn-ghost" id="btnWebLogin" style="flex:1">打开官方登录页</button>
+          <button class="btn-ghost" id="btnWebLoginDone" style="flex:1">我已完成登录</button>
+        </div>
+        <div class="field-row" style="margin-top:8px">
+          <button class="btn-ghost" id="btnWebLoginReset" style="flex:1">滑块卡住了，重来</button>
+        </div>
+      </details>
     </div>
 
     <div class="login-alt">

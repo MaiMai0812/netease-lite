@@ -11,6 +11,9 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 
 const { Netease, QUALITY } = require('./api/endpoints.js');
+const { WebSession } = require('./web-session.js');
+const { WebLoginWindow } = require('./web-login.js');
+const { WebDriver } = require('./web-driver.js');
 const { Downloader } = require('./download.js');
 const { LocalIndex } = require('./local.js');
 const { uploadFilesSkippingDupes, CLOUD_EXT } = require('./cloud-upload.js');
@@ -67,6 +70,103 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const ne = new Netease();
+
+/**
+ * 网页会话桥（`electron/web-session.js`）：一个隐藏的 Chromium 窗口，加载
+ * music.163.com 后由**页面自己**发验证码 / 验证码登录那两条请求。
+ *
+ * 为什么非要绕这一圈：服务端按「这次请求处在什么会话」决定短信验证码发几位。
+ * 主进程再怎么拼 cookie / Referer / UA，`sDeviceId`、`ntes_utid`、`WM_NI`、
+ * `WM_NIKE` 这些由页面 JS 生成的指纹都补不出来，TLS 指纹也不一样 —— 于是拿到的
+ * 一直是 4 位码（见 `api/endpoints.js` 的 `sendCaptcha`）。
+ *
+ * 只在真正发码 / 验证码登录时才创建窗口，登录完就闲置，不占用户注意力。
+ */
+const webSession = new WebSession();
+ne.attachWebSession(webSession);
+
+/**
+ * 网页登录窗口：加载网易云官方登录页，用户在上面点「获取验证码」（6 位通道，
+ * 带易盾滑块），登录成功后 cookie 从这里回到主进程。
+ */
+const webLogin = new WebLoginWindow({
+  onCookie: async (cookieStr) => {
+    // 复用「粘贴 Cookie 登录」那条已经验证过的路径：先问 account 接口确认
+    // 这份 cookie 真的能换来账号信息，再落盘 —— 免得把一份没登录成功的 cookie
+    // 存进配置，下次启动又是一个「看起来登录了其实没有」的状态。
+    const r = await applyCookieLogin(cookieStr);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('auth:webLoginResult', r);
+    }
+  },
+});
+
+/**
+ * 驱动登录（B 方案）：隐藏窗口里跑官方登录页，界面画在我们自己的登录弹窗里。
+ *
+ * 与上面的 `webLogin` 的区别：那个是「整个官方页面给用户看」，这个是
+ * 「官方页面在后台跑，用户只看到我们画的手机号/验证码/滑块」。
+ */
+const webDriver = new WebDriver();
+
+/** 轮询驱动会话里的 MUSIC_U，登录成功后把整段 cookie 交给主进程。 */
+let drivePoll = null;
+function startDrivePoll() {
+  stopDrivePoll();
+  drivePoll = setInterval(async () => {
+    try {
+      const ck = await webDriver.cookies();
+      if (ck && ck.MUSIC_U) {
+        stopDrivePoll();
+        const str = Object.entries(ck).map(([k, v]) => `${k}=${v}`).join('; ');
+        const r = await applyCookieLogin(str);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('auth:webLoginResult', r);
+        }
+      }
+    } catch { /* 窗口关掉了就算了 */ }
+  }, 1200);
+}
+function stopDrivePoll() {
+  if (drivePoll) { clearInterval(drivePoll); drivePoll = null; }
+}
+
+/**
+ * 预热驱动窗口。
+ *
+ * 早先这一步是「用户点开登录弹窗、再点获取验证码」时才做的：建隐藏窗口 → 加载
+ * 官方登录页 → 等 8 秒 → 找 frame → 三步点进手机号表单。用户看到的就是「点
+ * 获取验证码之后转圈十几秒」（用户 m03089 报的正是这个）。
+ *
+ * 现在改成**应用一启动就在后台悄悄跑**，等用户真去登录时，驱动早就停在手机号
+ * 表单上了，点一下发码基本是秒回。
+ *
+ * 全程 `show:false` 的隐藏窗口，不抢焦点、不上任务栏；失败也不打扰用户。
+ *
+ * ⚠️ 这个函数**只由启动时那一次调用驱动**（以及 `auth:driveWarm`）。用户真正点
+ * 「获取验证码」时不走它 —— `webDriver.open()` 自己幂等，串进预热只会让操作排队。
+ */
+let driveWarm = null;
+function warmDrive() {
+  if (driveWarm) return driveWarm;
+  driveWarm = (async () => {
+    try {
+      const r = await webDriver.open();
+      // 页面没加载出来（代理/DNS/断网）就别往下点按钮了：让调用方拿到原因，
+      // 并且把这次预热作废，下次点击能重新来一遍。
+      if (r && r.ok === false) {
+        driveWarm = null;
+        return { ok: false, message: r.message || '官方登录页打不开' };
+      }
+      await webDriver.ensurePhoneForm();
+      return { ok: true };
+    } catch (e) {
+      driveWarm = null; // 失败允许下次重试
+      return { ok: false, message: String((e && e.message) || e) };
+    }
+  })();
+  return driveWarm;
+}
 
 // 皮肤 id → 窗口首帧底色。加皮肤时这里要跟着加，否则冷启动会闪一下经典黑的深灰。
 // 取值与 skins.css / mini.css 里各皮肤的 --bg-0 对齐。
@@ -343,7 +443,17 @@ function createWindow() {
     }
   });
 
-  mainWindow.on('closed', () => { mainWindow = null; closeMini(true); });
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    closeMini(true);
+    // 网页会话是一个隐藏窗口。它在的时候 `window-all-closed` 永远不会触发
+    // （最后一个可见窗口关掉了，但隐藏窗口还活着），进程就会带着一个看不见的
+    // Chromium 窗口留在后台。所以主窗口一关就把它一起收掉；收完若已没有可见
+    // 窗口，直接退出 —— 不依赖 `window-all-closed` 的触发时序。
+    webSession.destroy();
+    const visible = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && w.isVisible());
+    if (!visible.length) app.quit();
+  });
 }
 
 // ---------------------------------------------------------------- image proxy
@@ -881,6 +991,8 @@ function registerIpc() {
       }
       // 发码前会补访客指纹（见 client.ensureVisitor），顺手存下来，
       // 让下次启动还是同一个「浏览器会话」，而不是每次都是新访客。
+      // 网页会话那条路（web-session.js）用的是自己的 persist: 分区，登录态由它自己
+      // 维护；这里存的是主 jar 的访客指纹，用于网页会话起不来时的回落请求。
       if (method === 'sendCaptcha' || method === 'loginCaptcha') {
         config.visitor = ne.getVisitor();
         saveConfig();
@@ -950,6 +1062,116 @@ function registerIpc() {
     saveConfig();
     return { ok: true };
   });
+
+  // ---- 网页登录（用户 m51012：直接把网页端登录页搬进软件）----
+  //
+  // 为什么不是再拼一次请求：用户实测 4 位码那条通道（客户端自己发）会 406，
+  // 而网页登录页那条 6 位通道不会 —— 差别在于网页发码前会先跑一遍易盾人机
+  // 验证（滑块），那个凭据拼参数复刻不出来。所以这里开真浏览器窗口加载官方
+  // 登录页，滑块由用户自己拖（见 electron/web-login.js）。
+  ipcMain.handle('auth:webLoginOpen', () => {
+    webLogin.open();
+    return { ok: true };
+  });
+  ipcMain.handle('auth:webLoginConfirm', () => webLogin.confirmManually());
+  ipcMain.handle('auth:webLoginReset', () => webLogin.reset());
+  ipcMain.handle('auth:webLoginClose', () => {
+    webLogin.close();
+    return { ok: true };
+  });
+
+  // ---- 驱动登录（B 方案）：官方页面在后台跑，界面我们画 ----
+  ipcMain.handle('auth:driveOpen', async () => {
+    try {
+      // 直接 `open()`：它是幂等的（窗口在就复用，毫秒级），自己就会等到登录卡片
+      // 画出来。以前这里先 `await warmDrive()` 再 `open()`，等于把用户的操作排在
+      // 后台预热后面 —— 冷启动那十几秒有一半是这么白等的。
+      const r = await webDriver.open();
+      if (r && r.ok === false) {
+        return { ok: false, message: r.message || '官方登录页打不开' };
+      }
+      startDrivePoll();
+      const ef = await webDriver.ensurePhoneForm();
+      return { ok: ef.ok, probe: ef.probe, steps: ef.steps };
+    } catch (e) {
+      return { ok: false, message: String((e && e.message) || e) };
+    }
+  });
+  // 登录弹窗一打开就调它：只热身，不阻塞 UI，也不管成不成功。
+  ipcMain.handle('auth:driveWarm', () => {
+    warmDrive();
+    return { ok: true };
+  });
+  ipcMain.handle('auth:driveProbe', () => webDriver.probe());
+  // 填手机号带一次自愈（用户 m13804：点获取验证码卡很久，最后说「官方页面没找到
+  // 手机号输入框」）。两种真实成因：
+  //   ① 官方页把 `x-URS-iframe` 自己重挂了一遍，我们缓存的 frame 引用 detach 了
+  //      → `fillPhone()` 内部会重认 frame 再填（见 web-driver.js）；
+  //   ② 界面缓存了「驱动已就绪」，其实用户切过页签、窗口已经被 `driveClose` 关掉
+  //      → 这里发现窗口没了就重新开一遍再填，而不是直接报错。
+  //
+  // 注意这里**不再先 await warmDrive()**：预热是个长任务（要等整页 + 点进表单），
+  // 而 `webDriver.open()` 自己就是幂等的、复用窗口时是毫秒级。把两者串起来等于
+  // 让用户替预热排队 —— 上一版「卡发送中」有很大一块就是排在这儿。
+  ipcMain.handle('auth:driveFillPhone', async (_e, phone, cc) => {
+    const revive = async () => {
+      try {
+        if (!webDriver.isOpen()) {
+          const r = await webDriver.open();
+          if (r && r.ok === false) return false;
+          startDrivePoll();
+        }
+        await webDriver.ensurePhoneForm();
+        return webDriver.isOpen();
+      } catch { return false; }
+    };
+    try {
+      const r = await webDriver.fillPhone(phone, cc);
+      if (r && r.ok) return r;
+      await revive();
+      const ef = await webDriver.ensurePhoneForm();
+      if (ef && ef.probe && (ef.probe.hasPhone || ef.probe.hasCode)) {
+        const r2 = await webDriver.fillPhone(phone, cc);
+        if (r2 && r2.ok) return r2;
+        return { ...r2, probe: r2.probe || ef.probe };
+      }
+      return r;
+    } catch (e) {
+      const back = await revive();
+      if (back) {
+        try {
+          const r3 = await webDriver.fillPhone(phone, cc);
+          if (r3 && r3.ok) return r3;
+          return r3;
+        } catch (e2) {
+          return { ok: false, message: String((e2 && e2.message) || e2) };
+        }
+      }
+      return { ok: false, message: String((e && e.message) || e) };
+    }
+  });
+  ipcMain.handle('auth:driveSendCode', () => webDriver.sendCode());
+  ipcMain.handle('auth:driveCaptcha', () => webDriver.captcha());
+  ipcMain.handle('auth:driveCaptchaShot', (_e, box) => webDriver.captchaShot(box));
+  ipcMain.handle('auth:driveFillCode', (_e, code) => webDriver.fillCode(code));
+  ipcMain.handle('auth:driveLogin', () => webDriver.login());
+  ipcMain.handle('auth:driveClose', async () => {
+    stopDrivePoll();
+    await webDriver.close();
+    return { ok: true };
+  });
+
+  /**
+   * 滑块透传：把用户在我们 UI 上的鼠标动作，转发到隐藏窗口里的真实坐标。
+   *
+   * 易盾的滑块认 `isTrusted` 的指针事件，合成事件一律判失败 —— 所以只能把
+   * 真实鼠标事件发进那个隐藏窗口。坐标由 UI 传（它知道滑块画在哪）。
+   *
+   * 转发逻辑在驱动里（`webDriver.pointer`），主进程只做参数透传 —— 早先这里是
+   * 主进程直接调 `webDriver._cdp(...)`，等于让主进程去摸驱动的私有 CDP 通道，
+   * 驱动换实现（现在只有滑块还走 CDP）就得跟着改。
+   */
+  ipcMain.handle('auth:drivePointer', async (_e, ev) => webDriver.pointer(ev));
 
 
   ipcMain.handle('config:get', () => ({ ...config, cookie: undefined, hasCookie: !!config.cookie }));
@@ -1498,12 +1720,32 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     createWindow();
 
+    // 主界面出来之后，后台悄悄把官方登录页的驱动窗口热起来。
+    // 不阻塞启动，失败也不打扰用户（用户真去登录时还会再试一次）。
+    //
+    // 500ms 就动手：官方登录页要 3~4 秒才把外壳 frame 建好、再花 ~2 秒点到手机号
+    // 表单，用户从看到界面到点「获取验证码」通常要 3 秒以上。以前拖到 4 秒才开始
+    // 预热，用户手快一点就撞上冷路径 —— 实测要等 6~7 秒，界面上就是「发送中…」一直转。
+    //
+    // 不能更早了：再往前就会和主窗口的首帧抢 CPU / 网络，启动那一秒会明显变卡。
+    setTimeout(() => { warmDrive(); }, 500);
+
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
   });
 
-  app.on('window-all-closed', () => app.quit());
+  // 关主窗口就退出：网页会话那个窗口是隐藏的，不能让「全关」永远不成立
+  // （否则用户关了主界面，进程还带着一个看不见的 Chromium 窗口留在后台）。
+  app.on('window-all-closed', () => {
+    webSession.destroy();
+    app.quit();
+  });
+  app.on('before-quit', () => {
+    webSession.destroy();
+    stopDrivePoll();
+    webDriver.close().catch(() => {});
+  });
 }
 
 process.on('uncaughtException', (e) => console.error('[main] uncaught:', e));

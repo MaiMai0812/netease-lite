@@ -4,8 +4,8 @@
  * Every method takes plain JS values and returns plain JS objects, so the
  * renderer never sees a cookie, a signature or a raw envelope.
  */
-const { NeteaseClient, ApiError } = require('./client.js');
-const { md5 } = require('./crypto.js');
+const { NeteaseClient, ApiError, BASE } = require('./client.js');
+const { md5, weapi } = require('./crypto.js');
 
 const QUALITY = {
   standard: { level: 'standard', br: 128000, label: '标准 128k' },
@@ -57,6 +57,23 @@ const COMMENT_TYPE = {
 };
 
 class Netease extends NeteaseClient {
+  constructor() {
+    super();
+    /**
+     * 网页会话桥（`electron/web-session.js`）。有它的时候，发验证码与验证码登录
+     * 先交给隐藏的 Chromium 窗口在 music.163.com 的页面里发 —— 那是唯一能拿到
+     * 「网页会话」风险档、从而收到 6 位验证码的通道。没有它（例如单元测试直接
+     * `new Netease()`）就退回主进程请求，行为与以前一致。
+     */
+    this.webSession = null;
+  }
+
+  /** 由 main.js 在启动时注入。 */
+  attachWebSession(ws) {
+    this.webSession = ws || null;
+    return this;
+  }
+
   // ================= auth =================
 
   async account() {
@@ -259,59 +276,162 @@ class Netease extends NeteaseClient {
   }
 
   /**
-   * 发送短信验证码 —— 用户 m47944 要求回到应用内，但**打的是网页端那条接口**。
+   * 发送短信验证码 —— **由真正的浏览器内核在网页会话里发**。
    *
-   * 网页登录弹窗点「获取验证码」时走的就是 `p4C.A6T("captcha-send")`，也就是
-   * `/api/sms/captcha/sent`；首页 `var GEnc = true`，`t8c.bc4q.redefine` 会把它
-   * 自动改写成 `/weapi/sms/captcha/sent` 并做 weapi 加密 —— 和我们这里一模一样，
-   * 参数也只有 `{ cellphone, ctcode }`（网页会把 `isBindPhone` 从 data 里删掉）。
+   * 为什么必须这样：网页登录弹窗点「获取验证码」走的是
+   * `p4C.A6T("captcha-send")` → `/api/sms/captcha/sent`，首页 `var GEnc = true`
+   * 会让 `t8c.bc4q.redefine` 把它改写成 `/weapi/sms/captcha/sent` 并做 weapi 加密。
+   * 我们原来就是照抄这条请求（参数也只有 `{ cellphone, ctcode }`，网页会把
+   * `isBindPhone` 从 data 里删掉），但**服务端给的仍是 4 位码**。
    *
-   * 所以「位数不一样」不是接口差异，而是服务端把这次请求当成什么会话：我们把
-   * 网页那套指纹补齐（访客 cookie + `os=pc` + csrf_token + 首页 Referer/Origin），
-   * 用户看到的就是一个正常的「输入手机号 → 获取验证码」，中间没有网页。
+   * 原因不在参数，在会话：服务端按这次请求所处的会话风险档决定发几位。网页之所以
+   * 是 6 位，靠的是真浏览器环境 —— `sDeviceId` / `ntes_utid` / `WM_NI` / `WM_NIKE` /
+   * `__snaker__id` 这批 cookie 只有页面 JS 跑起来才会生成，我们再怎么拼 Referer / UA /
+   * `os=pc` 都补不出来，TLS 指纹也不一样。
    *
-   * 返回 `{ ok, code, message, coolDownMs }`：`coolDownMs > 0` 时界面把按钮锁成
-   * 倒计时（`405 发送验证码间隔过短`、`406 操作频繁` 都用它）。
+   * 实测（`_probe/probe-bridge.cjs`）：同一个 IP、同一时刻、同一条接口，
+   *   隐藏窗口里的页面自己发 → `{"code":200,"data":true}`
+   *   主进程拿同一份 cookie 直发 → `406 操作频繁`
+   *
+   * 所以现在先让 [WebSession] 用隐藏的 Chromium 窗口去发，成功即返回；网页会话本身
+   * 起不来（没网 / 加载超时）才回落到原来的主进程请求，保证用户不会因为这条路坏了
+   * 就完全收不到码。
+   *
+   * 返回 `{ ok, code, message, coolDownMs, via }`：`coolDownMs > 0` 时界面把按钮锁成
+   * 倒计时（`405 发送验证码间隔过短`、`406 操作频繁` 都用它）；`via` 说明这次是谁发的
+   * （`web` = 网页会话，`api` = 回落的主进程请求），便于日志与界面提示。
    */
   async sendCaptcha(phone, countrycode = '86') {
+    const payload = { cellphone: String(phone), ctcode: String(countrycode) };
+    const web = await this._sendCaptchaViaWeb(payload);
+    if (web) return web;
+
+    // ---- 回落：原来的主进程请求（保留，别让这条路断了就发不出码）----
     this._ensureOsCookie();
     this.ensureVisitor();
     await this.ensureCsrf(true);
     let j;
     try {
-      j = await this.post('sms/captcha/sent', { cellphone: String(phone), ctcode: String(countrycode) }, true);
+      j = await this.post('sms/captcha/sent', payload, true);
     } catch (e) {
-      return { ok: false, code: e.code ?? -1, message: e.message || '发送失败', coolDownMs: 0 };
+      return { ok: false, code: e.code ?? -1, message: e.message || '发送失败', coolDownMs: 0, via: 'api' };
     }
     const code = Number(j.code);
     const msg = j.message || j.msg || '';
     if (code === 200 && j.data !== false) {
-      return { ok: true, code, message: '已发送', coolDownMs: 60000 };
+      return { ok: true, code, message: '已发送', coolDownMs: 60000, via: 'api' };
     }
     return {
       ok: false,
       code,
       message: msg || `发送失败（${code}）`,
       coolDownMs: code === 405 || code === 406 ? 60000 : 0,
+      via: 'api',
     };
   }
 
   /**
-   * 手机号 + 验证码登录（用户 m47944 恢复；发码见 [sendCaptcha]）。
+   * 让网页会话去发一次验证码 —— **直接调网页自己那行 JS**。
    *
-   * 和密码登录一样的道理：先走 App 方言（`interface.music.163.com/api/login/cellphone`），
-   * 那条路不会撞网页方言的 `-462` 风控门，而且真的在验码（错码回 `503 验证码错误`）；
-   * 网页方言三路口子只做兜底。
+   * 网址登录弹窗点「获取验证码」执行的就是 `bc4q('/api/sms/captcha/sent', {data})`，
+   * 页面里的 `GEnc` 改写会自动把它变成 `/weapi/sms/captcha/sent` 并由页面自己加密、
+   * 注入 csrf。这里不再自己拼 weapi，而是把网页那一击原样交给页面（见
+   * `web-session.js` 的 `callApi`）。`isBindPhone:false` 也照网页带上 —— 网页的
+   * `yf6C()` 会先读它判断走普通发码还是安全发码，然后才从 data 里删掉。
+   *
+   * @returns {Promise<null|object>} 网页会话不可用（没网、窗口起不来、请求层不在）
+   *   时返回 null，交给调用方回落到主进程请求；服务端答了就返回结果。
+   */
+  async _sendCaptchaViaWeb(payload) {
+    const ws = this.webSession;
+    if (!ws) return null;
+    let j = null;
+    try {
+      j = await ws.callApi('/api/sms/captcha/sent', {
+        isBindPhone: false,
+        cellphone: payload.cellphone,
+        ctcode: payload.ctcode,
+      }, { timeoutMs: 25000 });
+    } catch {
+      j = null;
+    }
+
+    // 请求层不可用（页面改版 / NEJ 没加载出来）→ 退到「页面上下文里自己 fetch」，
+    // 仍然是网页会话，只是要我们自己拼 weapi。两条都失败才交给主进程回落。
+    if (!j || j.code == null) j = await this._sendCaptchaViaWebFetch(payload);
+    if (!j || j.code == null) return null;
+
+    const code = Number(j.code);
+    const msg = j.message || j.msg || '';
+    try { this._absorbWebCookies(await ws.cookies()); } catch { /* ignore */ }
+    if (code === 200 && j.data !== false) {
+      return { ok: true, code, message: '已发送', coolDownMs: 60000, via: 'web' };
+    }
+    return {
+      ok: false,
+      code,
+      message: msg || `发送失败（${code}）`,
+      coolDownMs: code === 405 || code === 406 ? 60000 : 0,
+      via: 'web',
+    };
+  }
+
+  /** 发码的次选：页面上下文里自己 fetch（请求层不可用时）。 */
+  async _sendCaptchaViaWebFetch(payload) {
+    const ws = this.webSession;
+    if (!ws) return null;
+    try {
+      const cookies = await ws.cookies();
+      const csrf = cookies.__csrf || '';
+      const form = new URLSearchParams({
+        ...weapi({ ...payload, csrf_token: csrf }),
+      }).toString();
+      const url = `${BASE}/weapi/sms/captcha/sent?csrf_token=${encodeURIComponent(csrf)}`;
+      const res = await ws.postForm(url, form, { timeoutMs: 25000 });
+      return res.json || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 把网页会话里的 cookie 合并进主 jar。
+   *
+   * 目的只有一个：留档。网页会话那边才是「这一批请求」真正的通行证（`sDeviceId` 等），
+   * 主 jar 拿到它们之后，后续几条回落请求的风险档也会好一些；登录成功时
+   * `MUSIC_U` 也是从网页会话里取回来的（见 [loginCaptcha]）。
+   */
+  _absorbWebCookies(cookies) {
+    if (!cookies) return;
+    for (const [k, v] of Object.entries(cookies)) {
+      if (!k || v == null || v === '') continue;
+      this.cookies.set(k, v);
+    }
+  }
+
+  /**
+   * 手机号 + 验证码登录（发码见 [sendCaptcha]）。
+   *
+   * 顺序很重要：**先走网页会话**。验证码是网页会话发出去的（[sendCaptcha]），
+   * 服务端把它记在那个会话名下；用别处（App 方言 / 主进程那套 cookie）去换票据，
+   * 轻则 503「验证码错误」，重则 -462 安全验证 —— 用户看到的就是「码明明对，
+   * 登录就是不过」。所以先在同一个网页会话里登录，票据（MUSIC_U）也从网页会话里
+   * 取回来；网页会话不可用才退到 App 方言 → 网页方言那几路口子。
    */
   async loginCaptcha(phone, captcha, countrycode = '86') {
-    this._ensureOsCookie();
-    this.ensureVisitor();
+    const national = String(phone);
     const body = {
-      phone: String(phone),
+      phone: national,
       countrycode: String(countrycode),
       captcha: String(captcha),
       rememberLogin: 'true',
     };
+
+    const viaWeb = await this._loginCaptchaViaWeb(body);
+    if (viaWeb) return viaWeb;
+
+    this._ensureOsCookie();
+    this.ensureVisitor();
 
     const app = await this._loginApp(body);
     if (app.code === 200) {
@@ -324,7 +444,7 @@ class Netease extends NeteaseClient {
     const webAttempts = [
       ['/w/login/cellphone', { ...body, type: '1', https: 'true' }],
       ['/login/cellphone', body],
-      ['/sms/captcha/verify', { cellphone: String(phone), ctcode: String(countrycode), captcha: String(captcha) }],
+      ['/sms/captcha/verify', { cellphone: national, ctcode: String(countrycode), captcha: String(captcha) }],
     ];
     let webErr = null;
     for (const [path, data] of webAttempts) {
@@ -357,6 +477,117 @@ class Netease extends NeteaseClient {
     err.code = app.code;
     err.payload = app.payload;
     throw err;
+  }
+
+  /**
+   * 用网页会话登录并取回票据 —— 复刻网页登录弹窗那一串动作。
+   *
+   * 网页点「登录」时（`web-frame.js` 的 `b0e.hv2a`）做的是：
+   *
+   *     i4O = { countrycode, phone, rememberLogin, captcha }
+   *     l2G.vX0G(this.jd4s)                  // 先取设备令牌
+   *     this.jd4s(token)                     // 拿到后
+   *       Ar6d.checkToken = token
+   *       S6S.bFJ0K({ data: Ar6d })          // → captcha-login →
+   *                                          //   bc4q('/api/login/cellphone')
+   *
+   * 也就是说 **`checkToken` 是网页登录的一部分**，我们之前漏了它，等于提交了一次
+   * 「没有设备信息」的登录。这里补上：令牌由页面里的 Watchman SDK 现算
+   * （`web-session.js` 的 `getCheckToken`），算不出来就按网页的降级路径留空。
+   *
+   * 登录口用 `/api/login/cellphone`（网页的 `captcha-login`），和发码走同一个
+   * 页面会话；`bc4q` 会自己把它改写成我们习惯的 `/login/cellphone` 那一套加密通道。
+   *
+   * @returns {Promise<null|object>} 网页会话不可用时 null（交给调用方走回落）；
+   *   服务端答了 200 就把 MUSIC_U 收进主 jar 并返回成功；答了业务错误就抛出去。
+   */
+  async _loginCaptchaViaWeb(body) {
+    const ws = this.webSession;
+    if (!ws) return null;
+
+    // 网页顺序：先取 checkToken，再提交。取不到就留空，照网页的降级路径走。
+    let checkToken = '';
+    try {
+      checkToken = await ws.getCheckToken({ timeoutMs: 12000 });
+    } catch { /* 拿不到就留空 */ }
+
+    const data = {
+      countrycode: body.countrycode,
+      phone: body.phone,
+      rememberLogin: true,
+      captcha: body.captcha,
+      checkToken,
+    };
+
+    // 主路：网页自己的请求层（网页的 `mobile-login` / `captcha-login` 两个口子都试）。
+    // 网页降级配置 `GDegradeConfig.degradeLogin` 为真时用 `captcha-login`
+    // （`/api/login/cellphone`），否则走 `mobile-login`（`/api/w/login/cellphone`）。
+    const paths = checkToken
+      ? ['/api/w/login/cellphone', '/api/login/cellphone']
+      : ['/api/login/cellphone', '/api/w/login/cellphone'];
+
+    let j = null;
+    for (const path of paths) {
+      let r = null;
+      try {
+        r = await ws.callApi(path, path.includes('/w/login') ? { ...data, type: '1', https: 'true' } : data,
+          { timeoutMs: 25000 });
+      } catch { r = null; }
+      if (r && r.code != null) { j = r; break; }
+    }
+
+    // 次选：请求层不可用时，页面上下文里自己 fetch（仍是网页会话，只是自己拼 weapi）。
+    if (!j || j.code == null) j = await this._loginCaptchaViaWebFetch(data);
+    if (!j || j.code == null) return null;
+
+    const code = Number(j.code);
+    const msg = j.message || j.msg || '登录失败';
+
+    if (code === 200) {
+      // 票据在网页会话的 cookie 里；抄进主 jar，这个客户端后续所有请求都用它。
+      let cookies = {};
+      try { cookies = await ws.cookies(); } catch { /* 读不到就靠下面的 profile 判断 */ }
+      this._absorbWebCookies(cookies);
+      if (!this.isLoggedIn && j.profile) {
+        // 极端情况：cookie 读不到但服务端已经认了 —— 至少把 profile 交出去，
+        // 让上层知道「登录是成的」，而不是把人挡在门外。
+        return { code: 200, profile: j.profile, bindings: j.bindings || [] };
+      }
+      return { code: 200, profile: j.profile || null, bindings: j.bindings || [] };
+    }
+
+    // 凭据错误是最终答案，别再拿别的方言去撞 —— 用户改码才有意义。
+    if (this._isCredentialError(code)) {
+      const err = new Error(msg);
+      err.code = code;
+      err.payload = j;
+      throw err;
+    }
+    // -462 之类：交给 loginOutcome 抽出安全验证参数。
+    const err = new Error(msg);
+    err.code = code;
+    err.payload = j;
+    return loginOutcome(err);
+  }
+
+  /** 登录的次选：页面上下文里自己 fetch（网页请求层不可用时）。 */
+  async _loginCaptchaViaWebFetch(data) {
+    const ws = this.webSession;
+    if (!ws) return null;
+    try {
+      const cookies = await ws.cookies();
+      const csrf = cookies.__csrf || '';
+      const withCsrf = { ...data, csrf_token: csrf };
+      for (const path of ['/weapi/w/login/cellphone', '/weapi/login/cellphone']) {
+        const form = new URLSearchParams({ ...weapi(withCsrf) }).toString();
+        const url = `${BASE}${path}?csrf_token=${encodeURIComponent(csrf)}`;
+        const res = await ws.postForm(url, form, { timeoutMs: 25000 });
+        if (res.json && res.json.code != null) return res.json;
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   async logout() {

@@ -55,6 +55,37 @@ contextBridge.exposeInMainWorld('ne', {
     state: () => ipcRenderer.invoke('auth:state'),
     setCookie: (c) => ipcRenderer.invoke('auth:setCookie', c),
     clearCookie: () => ipcRenderer.invoke('auth:clearCookie'),
+    /** 打开网页登录窗口（官方登录页，滑块由用户自己拖）。 */
+    webLoginOpen: () => ipcRenderer.invoke('auth:webLoginOpen'),
+    /** 「我已完成」：让主进程读一次会话里的登录态。 */
+    webLoginConfirm: () => ipcRenderer.invoke('auth:webLoginConfirm'),
+    /** 清掉网页登录窗口的存储再重开（人机验证卡住时用）。 */
+    webLoginReset: () => ipcRenderer.invoke('auth:webLoginReset'),
+    webLoginClose: () => ipcRenderer.invoke('auth:webLoginClose'),
+    /**
+     * 网页登录结果。主进程在窗口里检测到 MUSIC_U 并校验通过后会推这个事件：
+     * `{ ok: true, profile }` 或 `{ ok: false, message }`。
+     */
+    onWebLoginResult: (cb) => {
+      const h = (_e, r) => cb(r);
+      ipcRenderer.on('auth:webLoginResult', h);
+      return () => ipcRenderer.removeListener('auth:webLoginResult', h);
+    },
+
+    // ---- 驱动登录（B 方案）：官方页面在后台跑，界面我们画 ----
+    driveOpen: () => ipcRenderer.invoke('auth:driveOpen'),
+    /** 只热身（登录弹窗一打开就调），不等结果。 */
+    driveWarm: () => ipcRenderer.invoke('auth:driveWarm'),
+    driveProbe: () => ipcRenderer.invoke('auth:driveProbe'),
+    driveFillPhone: (p, cc) => ipcRenderer.invoke('auth:driveFillPhone', p, cc),
+    driveSendCode: () => ipcRenderer.invoke('auth:driveSendCode'),
+    driveCaptcha: () => ipcRenderer.invoke('auth:driveCaptcha'),
+    driveCaptchaShot: (box) => ipcRenderer.invoke('auth:driveCaptchaShot', box),
+    driveFillCode: (c) => ipcRenderer.invoke('auth:driveFillCode', c),
+    driveLogin: () => ipcRenderer.invoke('auth:driveLogin'),
+    driveClose: () => ipcRenderer.invoke('auth:driveClose'),
+    /** 把滑块上的鼠标动作透传到隐藏窗口：`{type:'down'|'move'|'up', x, y}` */
+    drivePointer: (ev) => ipcRenderer.invoke('auth:drivePointer', ev),
   },
 
   config: {
