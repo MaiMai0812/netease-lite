@@ -103,10 +103,15 @@
   }
 
   function albumCard(a) {
+    // 右下角小字：专辑的发行/创建时间（用户 m02044 第②点）。
+    // 只有接口真的给了 publishTime 才画 —— 搜索结果里的专辑对象没有这个字段，
+    // 硬画一个「-」比不画更难看。
+    const date = a.publishTime ? U.fmtDate(a.publishTime) : '';
     const node = U.el(`<div class="card">
       <div class="card-cover">
         <img loading="lazy" src="${U.esc(global.ne.img(U.cover(a.cover, 300)))}" alt="">
         <div class="card-play" title="播放">${icon(ICON.play, 15)}</div>
+        ${date ? `<div class="card-date">${U.esc(date)}</div>` : ''}
       </div>
       <div class="card-name">${U.esc(a.name)}</div>
       ${a.artist ? `<div class="card-sub">${U.esc(a.artist)}</div>` : ''}
@@ -1474,14 +1479,61 @@
           }
         };
 
+        /* 专辑页签也分段加载（用户 m02044 第①点）。
+           以前写死 `artistAlbums(id, 50, 0)`，作品多的歌手（五月天 142 张、
+           林俊杰 62 张）后面那些专辑在这页**永远看不到**。接口本身是支持
+           `offset` 的（实测翻页零重叠），所以照「全部歌曲」那套写：
+           一页 50 张，剩下的点「加载更多」，按 id 去重后追加。 */
+        const ALBUM_PAGE = 50;
+        let albums = [];
+        let albumMore = true;
+        let albumBusy = false;
+
+        const paintAlbums = () => {
+          pane.innerHTML = '';
+          if (!albums.length) { pane.innerHTML = emptyState('暂无专辑'); return; }
+          if (albums.length > ALBUM_PAGE || albumMore) {
+            pane.appendChild(U.el(`<div class="page-sub">已加载 ${albums.length} 张${albumMore ? '' : '（全部）'}</div>`));
+          }
+          const g = U.el('<div class="grid"></div>');
+          albums.forEach((a) => g.appendChild(albumCard(a)));
+          pane.appendChild(g);
+          if (albumMore) {
+            const btn = U.el(`<button class="cm-loadmore">加载更多（已 ${albums.length} 张）</button>`);
+            btn.addEventListener('click', loadMoreAlbums);
+            pane.appendChild(btn);
+          }
+        };
+
+        const loadMoreAlbums = async () => {
+          if (albumBusy) return;
+          albumBusy = true;
+          try {
+            const r = await svc.artistAlbums(id, ALBUM_PAGE, albums.length);
+            // 翻页边界偶尔重复给同一张（实测没出现过，但歌曲那边出现过），
+            // 按 id 去重后再追加，否则同一张专辑会在墙上出现两次。
+            const seen = new Set(albums.map((a) => a.id));
+            const add = r.albums.filter((a) => !seen.has(a.id));
+            albums = albums.concat(add);
+            // 服务端回了空页就是到底了 —— 只看 more 的话，若 more 一直为 true
+            // 会陷入「点一次什么也没多」的死循环。
+            albumMore = r.more && add.length > 0;
+            paintAlbums();
+          } catch (e) {
+            U.toast('加载失败：' + api.explain(e));
+          } finally {
+            albumBusy = false;
+          }
+        };
+
         const renderAlbums = async () => {
+          if (albums.length) { paintAlbums(); return; }
           pane.innerHTML = `<div class="grid">${skeletonGrid(8)}</div>`;
           try {
-            const r = await svc.artistAlbums(id, 50, 0);
-            if (!r.albums.length) { pane.innerHTML = emptyState('暂无专辑'); return; }
-            pane.innerHTML = '<div class="grid" id="arAlbumGrid"></div>';
-            const g = pane.querySelector('#arAlbumGrid');
-            r.albums.forEach((a) => g.appendChild(albumCard(a)));
+            const r = await svc.artistAlbums(id, ALBUM_PAGE, 0);
+            albums = r.albums;
+            albumMore = r.more && r.albums.length > 0;
+            paintAlbums();
           } catch (e) {
             pane.innerHTML = emptyState('专辑加载失败', api.explain(e));
           }

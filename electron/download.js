@@ -160,10 +160,23 @@ function tierRank(quality) {
  * 文件不直接碰 main.js 里的全局状态，单独测也容易。
  */
 class Downloader {
-  constructor({ getConfig, saveConfig, songUrl, songDetail, emit, onTaskDone, historyPath, isLocal }) {
+  constructor({ getConfig, saveConfig, songUrl, songDetail, emit, onTaskDone, historyPath, isLocal, unblockEnabled, vipHint }) {
     this.getConfig = getConfig;
     this.saveConfig = saveConfig;
     this.songUrl = songUrl;
+    /**
+     * 「换源开关此刻是开是关」。
+     *
+     * 下载失败时的措辞要跟着变：换源开着却仍然失败，说明「两条路都试过了」，
+     * 和「压根没试换源」是两件事，用户对下一步该做什么的判断完全不同。
+     * 缺省恒 false：注入的人没给，就按旧版本的行为描述。
+     */
+    this.unblockEnabled = typeof unblockEnabled === 'function' ? unblockEnabled : () => false;
+    /**
+     * 会员曲的提示语。由 main.js 注入，好让它能说清「打开换源试试」。
+     * 下载器不该知道设置项在哪，也不该替用户决定要不要打开。
+     */
+    this.vipHint = typeof vipHint === 'function' ? vipHint : (base) => base;
     // 补音轨号 / 碟号用。每日推荐、搜索这些接口回的 JSON 里没有 `no` / `cd`，
     // 只有 `/v3/song/detail` 有 —— 少了它，从每日推荐下的歌写不出 TRCK / TPOS，
     // 而官方客户端下的同名文件是带的（用户 m08537 第①点）。
@@ -622,21 +635,47 @@ class Downloader {
       let info = null;
       let used = levels[0];
       let privateType = '';
+      let viaUnblock = false;
+      // 「服务端答了、但没给 url」的那一条。必须单独留一份：会员曲的典型响应是
+      // `{code:-110, url:null, fee:1}` —— url 为空时如果直接 `continue` 把它丢掉，
+      // 后面的报错就只能拿到 `info === null`，于是永远落到「暂无版权或已下架」。
+      // 用户看到的就是「明明是会员曲，却说没版权」（2026-11 实测复现）。
+      let denied = null;
       for (const lv of levels) {
         const got = await this.songUrl(task.songId, lv);
-        if (!got || !got.url) continue;
+        if (!got) continue;
+        if (!got.url) {
+          // 有 fee / code 就先记下来，作为最后报错的原因；能拿到 url 的档位仍优先。
+          if (!denied) denied = got;
+          continue;
+        }
         // 试听片段不能算「拿到了」：存下来是 30 秒，比失败更误导。
         // 但它是有效信息，留着做最后的报错原因。
         if (got.trial) { info = info || got; continue; }
         const t = String(got.type || '').toLowerCase();
         if (!OPEN_TYPES.includes(t)) { privateType = t || '未知'; continue; }
-        info = got; used = lv; break;
+        info = got;
+        viaUnblock = got.src === 'unblock';
+        // 换源拿到的档位**不是**我们请求的那一档：请求无损、但对方只有 320k 时，
+        // 直链是 MP3，记成「无损」会让文件名和列表都撒谎。所以有 level 就认它。
+        used = (viaUnblock && got.level && TIERS.includes(got.level)) ? got.level : lv;
+        break;
       }
       if (!info || !info.url) {
         // 「接口能给、但我们不要」要单独说，别混进「已下架」里让人以为是版权问题
         if (privateType) throw new Error(`只能取到网易云私有格式（.${privateType}），无法下载`);
-        // fee === 1 是会员/付费专享；否则就是没版权或下架了
-        throw new Error(info && info.fee === 1 ? '需要会员或付费，无法下载' : '暂无版权或已下架');
+        // fee === 1 是会员/付费专享。fee 可能来自 info（只有试听片段时）也可能
+        // 来自 denied（连 url 都没给时）—— 两处都要看，否则会员曲会被报成没版权。
+        const fee = info && info.fee != null ? info.fee : (denied && denied.fee);
+        if (fee === 1) {
+          throw new Error(this.vipHint('需要会员或付费，无法下载'));
+        }
+        // 到这儿说明服务端既没给 url 也没标会员：真的没版权 / 下架。
+        // 但如果换源开着，用户会以为是「换源没用」——把两层原因都说清楚。
+        if (this.unblockEnabled && this.unblockEnabled()) {
+          throw new Error('换源也没找到可用的音频，网易这边同样没有直链（可能已下架或仅限会员）');
+        }
+        throw new Error('暂无版权或已下架');
       }
       if (info.trial) {
         // 服务端只给了试听片段。非会员点会员曲会走到这里 —— 宁可失败，
@@ -644,6 +683,9 @@ class Downloader {
         throw new Error('只能试听，无法下载完整歌曲（需要会员）');
       }
       task.quality = used;
+      // 换源下到的文件不是网易 CDN 的字节，列表里要能看出来 —— 否则用户日后
+      // 发现「这首音质怪怪的」会以为是网易的问题。
+      task.src = viaUnblock ? 'unblock' : 'netease';
       // 以服务端真正给出的容器定后缀，绝不信模板里写的东西。能走到这里说明
       // type 已经在 OPEN_TYPES 里过了（mp3/flac），下面只是按它取值。
       const type = String(info.type || '').toLowerCase();

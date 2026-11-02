@@ -189,6 +189,11 @@ let config = {
   //      | 'sunset'（落日余晖）| 'arcade'（街机风）
   skin: 'classic',
   // 设置页里那些开关，见 renderer/js/settings.js 的 DEFAULTS
+  // 其中 `settings.unblockVip`（会员曲目换源，1.2.0）**默认开**。它会把音频换成
+  // 第三方来源的字节，属于「听到的东西变了」的功能；但把它默认关掉的后果是
+  // 「下了会员曲还是报没版权，而且没人知道要去设置里拨一下」—— 1.2.0 首版就
+  // 是这么翻车的。想只听网易源的人自己去关。
+  // 原理、限制和实测记录都在 electron/api/unblock.js 顶部。
   settings: {},
   // 左侧栏个性化：被隐藏的 data-side 键名
   sideHidden: [],
@@ -204,6 +209,27 @@ let configPath = userDataDir ? path.join(userDataDir, 'config.json') : '';
 
 // ---------------------------------------------------------------- config
 
+/**
+ * 换源开关的默认值。**必须和 renderer/js/settings.js 的 DEFAULTS.unblockVip 一致**：
+ * 渲染层管显示、主进程管执行，两边默认值不同的话开关会「显示一个值、按另一个值跑」。
+ */
+const UNBLOCK_VIP_DEFAULT = true;
+
+/**
+ * 从配置里读换源开关，缺键时用默认值。
+ *
+ * 单独抽出来是因为有三处要读（启动时 / `config:get` / `config:set`），口径必须
+ * 一致。主进程看不到渲染层那份 DEFAULTS，所以默认值在这里硬编码一份。
+ *
+ * ⚠️ 缺键不能简单 `!!`：老用户的 config.json 里根本没有这个键，`!!undefined`
+ * 是 `false`，「默认开」在已有配置上就完全不生效 —— 1.2.0 首版正是这么翻车的
+ * （用户升级后下会员曲依旧报「暂无版权」）。
+ */
+function readUnblockVip(cfg) {
+  const v = cfg && cfg.settings ? cfg.settings.unblockVip : undefined;
+  return v === undefined ? UNBLOCK_VIP_DEFAULT : !!v;
+}
+
 function loadConfig() {
   try {
     let raw = fs.readFileSync(configPath, 'utf8');
@@ -218,6 +244,14 @@ function loadConfig() {
   // 访客指纹（`_ntes_nnid` / `_ntes_nuid`）单独存：它们是匿名态下也需要的
   // 「浏览器会话」凭据，跟着 config.cookie 走会被「未登录时清空」带走。
   if (config.visitor) ne.setVisitor(config.visitor.nnid, config.visitor.nuid);
+  // 换源开关存在 config.settings.unblockVip（和设置页其余开关一个地方），
+  // 必须在任何一次 songUrl 之前同步过去，否则冷启动第一首歌按旧设置走。
+  //
+  // ⚠️ 这里**不能**写 `!!(config.settings && config.settings.unblockVip)`：
+  // 老用户的 config.json 里根本没有这个键，`!!undefined` 是 `false`，于是
+  // 「默认开」在已有配置上完全不生效 —— 1.2.0 首版就是这个坑，用户升级后
+  // 下了会员曲依然报「暂无版权」。缺键时必须回落到 DEFAULTS 的 `true`。
+  ne.setUnblockVip(readUnblockVip(config));
 }
 
 let saveTimer = null;
@@ -348,6 +382,16 @@ const downloader = new Downloader({
     const hit = localIndex.resolve(id, quality);
     return !!(hit && hit.satisfied);
   },
+  /**
+   * 下载失败时的措辞要跟着换源开关走。
+   *
+   * 换源开着却仍然失败 = 两条路都试过了；换源关着 = 压根没试。
+   * 用户对这两种情况该做什么判断完全不同，所以不能都报同一句话。
+   */
+  unblockEnabled: () => !!ne.unblockVip,
+  vipHint: (base) => (ne.unblockVip
+    ? `${base}（换源也试过了，没找到这首歌的可用音频）`
+    : `${base} —— 可在 设置 → 播放 → 「会员曲目换源播放」里打开换源`),
   emit: broadcast,
   onTaskDone: (task) => {
     // 下载完成 = 本机确实有这个文件了，顺手登记进本地索引：歌曲行上的「√」
@@ -1174,7 +1218,15 @@ function registerIpc() {
   ipcMain.handle('auth:drivePointer', async (_e, ev) => webDriver.pointer(ev));
 
 
-  ipcMain.handle('config:get', () => ({ ...config, cookie: undefined, hasCookie: !!config.cookie }));
+  ipcMain.handle('config:get', () => ({
+    ...config,
+    cookie: undefined,
+    hasCookie: !!config.cookie,
+    // 把「缺键时的默认值」补进去再交给渲染层。不补的话，老配置里没有
+    // `settings.unblockVip`，设置页那个开关会显示成关，而主进程实际按默认
+    // 的「开」在跑 —— 开关显示的和做的不是一回事，比没有这个开关更糟。
+    settings: { unblockVip: readUnblockVip(config), ...(config.settings || {}) },
+  }));
   ipcMain.handle('config:set', (_e, patch) => {
     Object.assign(config, patch);
     saveConfig();
@@ -1182,6 +1234,11 @@ function registerIpc() {
     if (patch && patch.settings && mini.win && !mini.win.isDestroyed()) {
       const onTop = patch.settings.miniOnTop !== false;
       mini.win.setAlwaysOnTop(onTop, onTop ? 'floating' : 'normal');
+    }
+    // 换源开关改了要当场生效：用户点完开关回到播放页，下一首就该按新设置走，
+    // 不能让人以为「设置没反应」而重启一次。
+    if (patch && patch.settings && Object.prototype.hasOwnProperty.call(patch.settings, 'unblockVip')) {
+      ne.setUnblockVip(readUnblockVip({ settings: patch.settings }));
     }
     return { ok: true, config: { ...config, cookie: undefined } };
   });

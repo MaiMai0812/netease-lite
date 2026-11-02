@@ -6,6 +6,7 @@
  */
 const { NeteaseClient, ApiError, BASE } = require('./client.js');
 const { md5, weapi } = require('./crypto.js');
+const unblock = require('./unblock.js');
 
 const QUALITY = {
   standard: { level: 'standard', br: 128000, label: '标准 128k' },
@@ -66,11 +67,25 @@ class Netease extends NeteaseClient {
      * `new Netease()`）就退回主进程请求，行为与以前一致。
      */
     this.webSession = null;
+    /**
+     * 会员曲目换源开关（1.2.0）。由 main.js 在启动和 `config:set` 时同步过来。
+     * 关掉时 `songUrl` / `songUrlV1` 的行为和 1.1.2 一模一样，一次外网都不发。
+     */
+    this.unblockVip = false;
   }
 
   /** 由 main.js 在启动时注入。 */
   attachWebSession(ws) {
     this.webSession = ws || null;
+    return this;
+  }
+
+  /**
+   * 换源总闸。放方法而不是字段，是为了让 main.js 在设置变化时有个明确入口，
+   * 也让「开关到底有没有生效」这件事能在一行里读出来。
+   */
+  setUnblockVip(on) {
+    this.unblockVip = !!on;
     return this;
   }
 
@@ -821,7 +836,7 @@ class Netease extends NeteaseClient {
     });
     if (!Array.isArray(j && j.data)) return transportFailure(id, j);
     const d = j.data[0] || {};
-    return {
+    const out = {
       id,
       url: d.url || null,
       br: d.br || 0,
@@ -833,6 +848,53 @@ class Netease extends NeteaseClient {
       // freeTrialInfo present => only a preview clip is available
       trial: d.freeTrialInfo ? { start: d.freeTrialInfo.start, end: d.freeTrialInfo.end } : null,
       playable: !!d.url,
+    };
+    return this._maybeUnblock(id, quality, out);
+  }
+
+  /**
+   * 换源补位（1.2.0）。见 `api/unblock.js` 顶部那段说明。
+   *
+   * 只在三种情况下动手，其余一律原样返回：
+   *   - 开关关着（用户没要这个功能）
+   *   - 网易已经给了**整首**（url 有、没有 trial）—— 官方源永远优先，
+   *     绝不能用第三方音频顶掉能正常播放的歌
+   *   - 换源也拿不到（`findReplacement` 返回 null）
+   *
+   * 换成功时把 `code` / `fee` 一并抹平成「免费可播」，这样播放器的
+   * 「VIP」角标和下载队列的 `fee===1` 判定都会跟着放行 —— 和原 APK
+   * 对 `fee`/`payed` 的处理是一个思路（`hook.js:445-499`）。
+   * 但 `src: 'unblock'` 这个字段不许省：界面要能如实告诉用户
+   * 「这首放的不是网易的音频」，否则出了问题根本查不出来。
+   */
+  async _maybeUnblock(id, quality, info) {
+    if (!this.unblockVip) return info;
+    if (info && info.url && !info.trial) return info;
+
+    let got = null;
+    try {
+      got = await unblock.findReplacement(id, quality);
+    } catch {
+      got = null;
+    }
+    if (!got) return info;
+
+    return {
+      ...info,
+      url: got.url,
+      br: got.br,
+      // 换源拿到的 size 是探测出来的真实字节数，比网易记的账可信
+      size: got.size,
+      // 容器以实际字节为准（unblock.js 已经验过魔数）
+      type: got.type,
+      // 直链变了，原来的 md5 就作废了 —— 留着会让下载去校验一个对不上的值
+      md5: null,
+      trial: null,
+      fee: 0,
+      code: 200,
+      level: got.type === 'flac' ? 'lossless' : 'exhigh',
+      playable: true,
+      src: 'unblock',
     };
   }
 
@@ -860,7 +922,7 @@ class Netease extends NeteaseClient {
     });
     if (!Array.isArray(j && j.data)) return transportFailure(id, j);
     const d = j.data[0] || {};
-    return {
+    const out = {
       url: d.url || null,
       br: d.br || 0,
       size: d.size || 0,
@@ -873,6 +935,7 @@ class Netease extends NeteaseClient {
       trial: d.freeTrialInfo ? { start: d.freeTrialInfo.start, end: d.freeTrialInfo.end } : null,
       playable: !!d.url,
     };
+    return this._maybeUnblock(id, quality, out);
   }
 
   /** Batch URLs — one call for a whole queue, much faster than per-song. */

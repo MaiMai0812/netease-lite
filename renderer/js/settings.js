@@ -18,6 +18,11 @@
     commentBadge: true,     // 底栏评论按钮上的数量角标
     animations: true,       // 界面动效
     miniOnTop: true,        // 悬浮小窗始终置顶
+    // 会员曲目换源（1.2.0）。**默认开**：这是本版本的主功能，藏在设置里等于
+    // 没有 —— 1.2.0 首版把它做成默认关，结果用户下了会员曲还是报「暂无版权」，
+    // 因为没人知道要去设置里拨一下。想听纯网易源的人可以自己关掉。
+    // 原理与限制见 electron/api/unblock.js。
+    unblockVip: true,
     // 第 6 点新增的三项
     fade: true,             // 音乐淡出淡入（切歌 / 暂停时做短斜坡，避免爆音）
     // 启动时接着上次的进度继续。m38831 第③点把它从 false 翻成 true：
@@ -505,6 +510,7 @@
         ${this.row('默认音质', '切换后正在播放的歌曲会立刻换流', `<select class="set-select" data-key="quality">${opts}</select>`)}
         ${this.row('启动时自动签到', '每天一次，静默完成', this.switchCtl('autoCheckin', this.get('autoCheckin')))}
         ${this.row('播放失败自动跳过', '连续多首失败时会暂停，避免刷完整个队列', this.switchCtl('autoSkip', this.get('autoSkip')))}
+        ${this.row('会员曲目换源播放', '会员/付费曲放不了时，改从第三方音源取同一首歌的音频来播。听到的不是网易的音频，换源失败时仍按原样报错', this.switchCtl('unblockVip', this.get('unblockVip')))}
         ${this.row('音乐淡出淡入', '切歌与暂停时做一小段音量斜坡，避免爆音', this.switchCtl('fade', this.get('fade')))}
         ${this.row('记住上一次播放进度', '下次启动时接着上次的进度继续播', this.switchCtl('rememberProgress', this.get('rememberProgress')))}
         ${this.row('启动时打开的页面', '应用启动后先展示哪一页；选「上次离开时的页面」就接着关机前那一页', this.startPageCtl())}
