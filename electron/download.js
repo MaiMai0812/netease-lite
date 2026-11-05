@@ -160,7 +160,7 @@ function tierRank(quality) {
  * 文件不直接碰 main.js 里的全局状态，单独测也容易。
  */
 class Downloader {
-  constructor({ getConfig, saveConfig, songUrl, songDetail, emit, onTaskDone, historyPath, isLocal, unblockEnabled, vipHint }) {
+  constructor({ getConfig, saveConfig, songUrl, songDetail, emit, onTaskDone, historyPath, isLocal, adopt, unblockEnabled, vipHint }) {
     this.getConfig = getConfig;
     this.saveConfig = saveConfig;
     this.songUrl = songUrl;
@@ -191,6 +191,13 @@ class Downloader {
      * 缺省恒 false：注入的人没给，就老老实实全下。
      */
     this.isLocal = typeof isLocal === 'function' ? isLocal : () => false;
+    /**
+     * 「把这条下载记录补回本地索引」—— 可选，见 `_alreadyHave()` 里那段。
+     *
+     * 为什么下载器要管索引：只有它看得见「下过、文件还在、索引却没有」这件事。
+     * 补回去之后，「已下载音乐」和「本机已有」才是同一份事实。
+     */
+    this.adopt = typeof adopt === 'function' ? adopt : null;
     // 历史记录文件（<userData>/download-history.json）。
     //
     // 队列本身是纯内存态：重启后正在下的东西没法续传，但「下过什么、成功没有」
@@ -391,9 +398,10 @@ class Downloader {
    *    一条只会在列表里出现两行、两条 job 抢同一个 `.part`。这三种状态算「在办」。
    *  - **本机已经有文件**：`isLocal()` 交给 main.js 用本地索引判断（带音质比较 ——
    *    本地 128k 而用户这次要无损时应该去下，本地无损而这次要 128k 就直接用本地的）。
-   *    另外再兜一道 `done` 任务里记着、且文件确实还在的路径：用户「清空索引」之后
-   *    索引是空的，但下载记录仍能证明这首歌下过，不该再下一遍 —— 同样要比音质，
-   *    记录里那份不如这次要的档位时照旧去下。
+   *    索引是「已下载音乐」这一页的数据源，所以它说的话就是界面上看得到的那些歌。
+   *  - **索引里却没有、下载记录里有**：用户清空过索引、或者旧版本漏记（m05827），
+   *    这时不算「有」也不能直接下一份 —— 先 `adopt()` 把这份文件补进索引，
+   *    再按索引判断。这样列表和提示才是同一份事实。
    *
    * `error` / `canceled` 的旧任务不算数：那是失败或用户主动放弃的，重来一次是
    * 用户的正当意图（列表里也专门留着「重试」）。
@@ -406,14 +414,24 @@ class Downloader {
       && (t.state === 'queued' || t.state === 'running' || t.state === 'paused')
     ));
     if (inflight) return 'queued';
-    const done = this.tasks.some((t) => (
+    /**
+     * 下载记录里下过、文件也还在，但本地索引里没有（索引漏记 / 被清空过）：
+     * 先把这份补回索引，再统一按索引判断。
+     *
+     * 不补就是用户 m05827 碰到的那种打架 —— 「已下载音乐」里没有这首，点下载
+     * 却回一句「本机已有」，提示和列表各说各话，用户只能判定这句提示在骗人。
+     * 补回去以后两边是同一份事实：界面上看得到，提示也说得出口。
+     */
+    const done = this.tasks.find((t) => (
       Number(t.songId) === id && t.state === 'done' && t.file && fs.existsSync(t.file)
-      // 「下过」不等于「已经够了」：上次下的是 320k、这次用户设成无损，就该去
-      // 下一份无损（FLAC），不能因为记录里有这一首就跳过。反过来，上次下的
-      // 是无损、这次只要 320k，用本机那份就行，没必要再下一遍。
-      && tierRank(t.quality) >= tierRank(quality)
     ));
-    if (done) return 'local';
+    if (done && this.adopt) {
+      let known = false;
+      try { known = !!this.isLocal(id, quality); } catch { known = false; }
+      if (!known) {
+        try { this.adopt(id, done.file, done.quality); } catch { /* 补索引失败不该挡住下载 */ }
+      }
+    }
     let local = false;
     try { local = !!this.isLocal(id, quality); } catch { local = false; }
     return local ? 'local' : false;

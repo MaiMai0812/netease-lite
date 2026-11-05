@@ -383,6 +383,18 @@ const downloader = new Downloader({
     return !!(hit && hit.satisfied);
   },
   /**
+   * 把一条「确实下过、文件还在」的记录补回本地索引（用户 m05827）。
+   *
+   * 索引和下载记录本来该说同一件事，但索引出过漏记：文件下好了、记录也在，
+   * 索引里却没有这一条 —— 界面上「已下载音乐」少一首，点下载又说「已有」。
+   * 补进去之后两边一致，用户看得到也点得明白。
+   */
+  adopt: (id, file, quality) => {
+    if (!localIndex.add(id, file, quality)) return false;
+    broadcast('local:changed', { ids: localIndex.ids(), info: localIndex.info() });
+    return true;
+  },
+  /**
    * 下载失败时的措辞要跟着换源开关走。
    *
    * 换源开着却仍然失败 = 两条路都试过了；换源关着 = 压根没试。
@@ -415,6 +427,20 @@ const downloader = new Downloader({
     } catch { /* 通知失败不影响下载本身 */ }
   },
 });
+
+/**
+ * 开机对账：下载记录里「done、文件确实还在」、索引里却没有的歌，补回索引（用户 m05827）。
+ *
+ * 以前 `LocalIndex.add()` 只改内存不落盘，一批歌下完之后进程一退，这几条索引
+ * 就永久丢了 —— 文件在、「已下载音乐」少几首、点下载又说「已有」。这里每次启动
+ * 对一遍账，存量数据自愈；`add()` 现在也自己落盘，不会再有新的漏记。
+ */
+try {
+  const fixed = localIndex.reconcile(downloader.tasks);
+  if (fixed.added) console.log(`[local] 补齐索引 ${fixed.added} 条，现共 ${fixed.total} 条`);
+} catch (e) {
+  console.error('[local] 索引对账失败', e);
+}
 
 // ---------------------------------------------------------------- window
 

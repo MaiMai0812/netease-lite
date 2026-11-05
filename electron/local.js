@@ -445,8 +445,46 @@ class LocalIndex {
     this.load();
     const n = Number(id);
     if (!n || !file) return false;
-    this.map.set(n, { file, quality: String(quality || '') });
+    const q = String(quality || '');
+    const prev = this.map.get(n);
+    this.map.set(n, { file, quality: q });
+    /**
+     * 立刻落盘（用户 m05827 报的问题）。
+     *
+     * 以前这里只改内存：下载完成时条目进了 map，但进程退出前只要没有别的路径
+     * 再触发一次 `save()`，这份记录就永远停在磁盘上的旧版本 —— 文件明明下好了、
+     * 「已下载音乐」却少这一首，点下载又因为下载记录还认得它而回一句「已有」，
+     * 列表和提示各说各话。一次 save 只是几十 KB 的 JSON 写，下一首写一次划得来。
+     */
+    if (!prev || prev.file !== file || prev.quality !== q) this.save();
     return true;
+  }
+
+  /**
+   * 拿下载记录把索引补齐（用户 m05827 第②点）。
+   *
+   * 起因：有一批歌的文件在、下载记录也在，索引里却没有（那时 `add()` 还不落盘），
+   * 于是「已下载音乐」比下载目录少几首，点下载又说「已有」。这里用 `done` 记录
+   * 做一次对账：文件确实还在、索引里又没有的，补回去。
+   *
+   * 只补不删 —— 索引里已有的条目可能带着比旧记录更新的档位，不该被盖掉；
+   * 文件已经不在了的旧记录直接跳过（那种情况 `entries()` 会自己剔）。
+   */
+  reconcile(tasks) {
+    this.load();
+    let added = 0;
+    for (const t of tasks || []) {
+      if (!t || t.state !== 'done' || !t.file) continue;
+      const id = Number(t.songId);
+      if (!id || this.map.has(id)) continue;
+      let st = null;
+      try { st = fs.statSync(t.file); } catch { st = null; }
+      if (!st || !st.isFile()) continue;
+      this.map.set(id, { file: t.file, quality: String(t.quality || '') });
+      added++;
+    }
+    if (added) this.save();
+    return { added, total: this.map.size };
   }
 
   /**
