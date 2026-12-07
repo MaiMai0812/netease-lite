@@ -77,7 +77,7 @@ function getText(url, { timeout = DEFAULT_TIMEOUT, redirect = 3, headers = {} } 
     const mod = u.protocol === 'https:' ? https : require('node:http');
     const req = mod.get(url, {
       headers: {
-        'user-agent': 'netease-lite/1.2.0 (+https://github.com/Airisey/netease-lite)',
+        'user-agent': 'netease-lite/1.2.2 (+https://github.com/MaiMai0812/netease-lite)',
         accept: 'application/json, audio/*;q=0.8, */*;q=0.5',
         ...headers,
       },

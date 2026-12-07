@@ -26,8 +26,14 @@ const bootSkin = argvValue('--boot-skin=') || 'classic';
  * 「关于」页也就不会先闪一下旧版本号。
  */
 const appVersion = argvValue('--app-version=');
-const REPO_DESKTOP = 'https://github.com/Airisey/netease-lite';
-const REPO_ANDROID = 'https://github.com/Airisey/netease-lite-android';
+/**
+ * 两个仓库地址（「关于」页显示与点击共用这一份）。
+ *
+ * 页面里**不能**再抄一遍：显示文本读的是这里、点击却另写死一串常量的话，
+ * 改一处就会变成「看着点 A、打开的是 B」。改地址只改这两行。
+ */
+const REPO_DESKTOP = 'https://github.com/MaiMai0812/netease-lite';
+const REPO_ANDROID = 'https://github.com/MaiMai0812/netease-lite-android';
 
 contextBridge.exposeInMainWorld('ne', {
   /** 版本号与两个仓库地址（「关于」页用），见上面的注释。 */

@@ -70,6 +70,26 @@
     { key: 'sub', label: '收藏的歌单', icon: 'layers' },
   ];
 
+  /**
+   * 「关于」页的快捷键表（[按键, 说明]）。渲染成两列网格，一行两个、两列左对齐。
+   *
+   * 以前是一整条用 `·` 串起来的长句，窗口一窄就折成三四行、每行还被 `·` 咬断，
+   * 看起来像一串密钥而不是说明。拆成条目后行高一致，扫一眼就能找到要按的那组键。
+   *
+   * 顺序决定两列的分组（按下标流式排：1 左上、2 右上、3 左下…），别随手打乱。
+   * 内容必须和 app.js 的 `bindKeyboard()` 对得上——那里才是真正生效的按键。
+   */
+  const KEYS = [
+    ['空格', '播放 / 暂停'],
+    ['← →', '快退快进 5 秒'],
+    ['Ctrl+← →', '上一首 / 下一首'],
+    ['↑ ↓', '音量'],
+    ['L', '歌词页'],
+    ['Q', '播放列表'],
+    ['Ctrl+F', '搜索'],
+    ['F12', '开发者工具'],
+  ];
+
   const PAGES = [
     { id: 'play', label: '播放', icon: 'play' },
     { id: 'download', label: '下载', icon: 'download' },
@@ -360,8 +380,10 @@
 
     act(name) {
       if (name === 'devtools') global.ne.window.control('toggleDevTools');
-      if (name === 'repo') global.ne.openExternal('https://github.com/Airisey/netease-lite');
-      if (name === 'repo-android') global.ne.openExternal('https://github.com/Airisey/netease-lite-android');
+      // 地址只认 preload 注入的那份（`global.ne.repo`），不要在这里再抄一遍字符串：
+      // 抄一遍的结果就是显示换了、点击还去旧仓库。
+      if (name === 'repo') global.ne.openExternal((global.ne.repo || {}).desktop || 'https://github.com/MaiMai0812/netease-lite');
+      if (name === 'repo-android') global.ne.openExternal((global.ne.repo || {}).android || 'https://github.com/MaiMai0812/netease-lite-android');
       if (name === 'cacheDir') this.pickCacheDir();
       if (name === 'cacheReset') this.resetCacheDir();
       if (name === 'refresh') this.refreshApp();
@@ -623,19 +645,33 @@
         <div class="set-side-list">${rows}</div>`;
     },
 
+    /**
+     * 「关于」页。版本号来自 package.json（主进程经 argv 传进来，见 preload 的
+     * 注释），拿不到时退回 '—'，绝不硬编码——硬编码的结果就是升级后还写着旧版本。
+     *
+     * 快捷键拆成 `.set-about-keys` 两列网格（用户第 1 点），数据见模块顶部的 KEYS。
+     */
     page_about() {
-      // 版本号来自 package.json（主进程经 argv 传进来，见 preload 的注释）。
-      // 拿不到时退回 '—'，绝不硬编码——硬编码的结果就是升级后还写着旧版本。
       const ver = global.ne.appVersion || '—';
       const repo = global.ne.repo || {};
+      // 显示文本和点击跳转必须来自同一个值：以前显示读 `repo.desktop`，
+      // 点击却在 act() 里另写死一串地址，只改一处就会变成「看着点 A、
+      // 打开的是 B」。两边都读 repo，就不会再岔开。
+      const repoDesktop = repo.desktop || 'https://github.com/MaiMai0812/netease-lite';
+      const repoAndroid = repo.android || 'https://github.com/MaiMai0812/netease-lite-android';
       const el = (navigator.userAgent.match(/Electron\/[\d.]+/) || [''])[0].replace('Electron/', '') || '—';
+      const keys = KEYS.map(([k, what]) =>
+        `<div class="set-about-key"><code>${U.esc(k)}</code><span>${U.esc(what)}</span></div>`).join('');
       return `<div class="set-page-title">关于</div>
         <div class="set-about">
           <div><b>网易云音乐 Lite</b> — Windows 第三方轻量客户端</div>
           <div>版本 <code>${U.esc(ver)}</code> · Electron <code>${U.esc(el)}</code></div>
-          <div>快捷键：<code>空格</code> 播放 / 暂停 · <code>← →</code> 快退快进 5 秒 · <code>Ctrl+← →</code> 上一首 / 下一首 · <code>↑ ↓</code> 音量 · <code>L</code> 歌词页 · <code>Q</code> 播放列表 · <code>Ctrl+F</code> 搜索 · <code>F12</code> 开发者工具</div>
-          <div>源码：<span class="set-link" data-act="repo">${U.esc(repo.desktop || 'github.com/Airisey/netease-lite')}</span>（点击用浏览器打开）</div>
-          <div>安卓版：<span class="set-link" data-act="repo-android">${U.esc(repo.android || 'github.com/Airisey/netease-lite-android')}</span></div>
+          <div class="set-about-keys">
+            <div class="set-about-keys-title">快捷键</div>
+            ${keys}
+          </div>
+          <div>源码：<span class="set-link" data-act="repo" title="${U.esc(repoDesktop)}">${U.esc(repoDesktop)}</span></div>
+          <div>安卓版：<span class="set-link" data-act="repo-android" title="${U.esc(repoAndroid)}">${U.esc(repoAndroid)}</span></div>
           <div>数据来自网易云音乐公开接口，仅用于学习与个人使用。</div>
           <div><span class="set-link" data-act="devtools">打开开发者工具</span> · <span class="set-link" data-act="reset">恢复默认设置</span></div>
         </div>`;

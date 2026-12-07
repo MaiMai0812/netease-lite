@@ -91,11 +91,49 @@ class Netease extends NeteaseClient {
 
   // ================= auth =================
 
-  async account() {
-    const j = await this.tryGet('/api/nuser/account/get');
-    if (j.profile) this.profile = j.profile;
-    else this.profile = null;
-    return { loggedIn: !!j.profile, profile: j.profile || null, account: j.account || null };
+  /**
+   * 问一次 `/api/nuser/account/get`：这串 Cookie 到底还认不认。
+   *
+   * 启动自检和「粘贴 Cookie 登录」共用这里，但两者对 Set-Cookie 的期待相反：
+   * 登录要收下服务端刷新的票据（`absorb: true`），自检只是读一眼，必须在
+   * `absorb: false` 下跑 —— 否则一次慢了几秒的探测会把响应里的旧票据写回
+   * jar，正好盖掉这期间刚登录的新会话。
+   *
+   * 返回值里 `loggedIn` 只回答「这一次请求看到了账号」，调用方还要自己确认
+   * 期间没有换过账号（见 main.js 的 auth:state）。
+   *
+   * `opts.timeoutMs` 决定最多等多久：启动自检卡住的是首帧，给 4 秒；登录要
+   * 等用户刚拿到的那串 Cookie 被服务端确认，给足 8 秒。
+   */
+  async account(opts = {}) {
+    const absorb = opts.absorb === true;
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 8000;
+    const token = this.cookies.get('MUSIC_U');
+    let j;
+    try {
+      // 自检只读当前账号；严格请求保留网络/服务异常，到点就结束等待。
+      j = await this.get('/api/nuser/account/get', {}, {
+        signal: AbortSignal.timeout(timeoutMs),
+        absorbCookies: absorb,
+      });
+    } catch (e) {
+      if (Number(e.code) !== 301) throw e;
+      j = { profile: null, account: null };
+    }
+    // 明确的空 profile 才代表未登录，缺字段的异常响应交给上层保留原状态。
+    if (!j || (!j.profile && j.profile !== null)) {
+      throw new ApiError(-1, '账号接口返回异常', j);
+    }
+    const current = this.cookies.get('MUSIC_U');
+    // 自检不写 Cookie，所以票据变了只可能是检查期间换了账号 —— 这份资料不能落。
+    // 登录路径（absorb）里票据变化来自这次响应自己的 Set-Cookie，属于同一次会话。
+    if (absorb || current === token) this.profile = j.profile || null;
+    return {
+      loggedIn: !!j.profile,
+      profile: j.profile || null,
+      account: j.account || null,
+      token: current,
+    };
   }
 
   /** ---- QR login ---- */

@@ -121,6 +121,7 @@ class NeteaseClient {
   // ---------- requests ----------
 
   async _fetch(url, init) {
+    const { absorbCookies = true, ...fetchInit } = init;
     const headers = Object.assign(
       {
         'User-Agent': UA,
@@ -129,12 +130,12 @@ class NeteaseClient {
         'Accept-Language': 'zh-CN,zh;q=0.9',
         Accept: '*/*',
       },
-      init.headers || {}
+      fetchInit.headers || {}
     );
     const cookie = this.getCookieString();
     if (cookie) headers.Cookie = cookie;
-    const res = await fetch(url, Object.assign({}, init, { headers }));
-    this._absorb(res);
+    const res = await fetch(url, Object.assign({}, fetchInit, { headers }));
+    if (absorbCookies) this._absorb(res);
     return res;
   }
 
@@ -145,7 +146,11 @@ class NeteaseClient {
       if (v !== undefined && v !== null) qs.set(k, String(v));
     }
     const url = (opts.base || BASE) + path + (qs.toString() ? '?' + qs : '');
-    const res = await this._fetch(url, { method: 'GET' });
+    const res = await this._fetch(url, {
+      method: 'GET',
+      signal: opts.signal,
+      absorbCookies: opts.absorbCookies,
+    });
     return this._parse(res, path);
   }
 

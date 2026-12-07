@@ -34,6 +34,10 @@ Windows 上的网易云音乐第三方轻量客户端。Electron + 原生 DOM，
 | `Esc` | 关闭队列 / 全屏页 / 弹窗 |
 | 鼠标侧键 | 后退 / 前进 |
 
+设置 → 关于页按两列展示快捷键（一行两个、左对齐）。应用启动后会请求网易云账号接口检查当前登录 Cookie：确认账号已失效时自动清除 Cookie 并切换到未登录状态；网络异常或请求超时时保留原登录态，后续可重试。
+
+仓库地址：源码 <https://github.com/MaiMai0812/netease-lite>，安卓版 <https://github.com/MaiMai0812/netease-lite-android>。
+
 ## 运行
 
 打包版双击 `网易云音乐 Lite.exe`。源码运行：

@@ -255,16 +255,106 @@ function loadConfig() {
 }
 
 let saveTimer = null;
+
+/** 真正落盘的那一步，`saveConfig` 的定时器和退出前的 flush 都走它。 */
+function writeConfigNow() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try {
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+  } catch (e) {
+    console.error('[config] save failed:', e.message);
+  }
+}
+
 function saveConfig() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
+  saveTimer = setTimeout(writeConfigNow, 250);
+}
+
+/**
+ * 退出前把还没落盘的那次改动写完。
+ *
+ * `saveConfig()` 有 250ms 防抖：清掉登录态之后 250ms 内关掉应用，config.json
+ * 里留着的还是那条旧 Cookie，下次启动又得重走一遍自检才能清干净。
+ */
+function flushConfig() {
+  if (saveTimer) writeConfigNow();
+}
+
+/** 只属于「当前账号」的那几个 cookie，清登录态时删掉它们，别的一概不动。 */
+const AUTH_COOKIES = ['MUSIC_U', '__csrf'];
+
+/**
+ * 清掉登录凭据和缓存资料，其他设置、本地索引与下载记录保持原样。
+ *
+ * ⚠️ 这里**不能** `ne.cookies.clear()`。jar 里除了登录票据还躺着访客指纹
+ * `_ntes_nnid` / `_ntes_nuid`，`client.js` 的 `ensureVisitor()` 明确写过
+ * 「每次重新生成等于每次都是新访客，风控反而更差」：账号过期这种最常见的
+ * 场景清掉它，等于让每个过期账号下次请求都换一张新面孔，反而更容易被风控
+ * 盯上。所以只摘掉登录票据，指纹留着（config.visitor 里也另存了一份）。
+ */
+function clearAuthState() {
+  for (const k of AUTH_COOKIES) ne.cookies.delete(k);
+  ne.profile = null;
+  config.cookie = '';
+  config.profile = null;
+  saveConfig();
+}
+
+// 主窗口与小窗同时查询状态时，同一账号只发一次自检请求。
+let authCheck = null;
+
+/**
+ * 对 `token` 这份登录票据做一次自检。
+ *
+ * 同一份票据的并发调用共用同一个 promise —— 启动时主窗口、小窗、迷你窗
+ * 会各问一次 `auth:state`，没有合流的话同一秒里会发三份一模一样的请求，
+ * 风控看着就像异常流量。
+ */
+function ensureAccountCheck(token) {
+  if (authCheck && authCheck.token === token) return authCheck.promise;
+  const check = { token };
+  check.promise = (async () => {
     try {
-      fs.mkdirSync(path.dirname(configPath), { recursive: true });
-      fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
-    } catch (e) {
-      console.error('[config] save failed:', e.message);
-    }
-  }, 250);
+      // `account()` 默认不收 Set-Cookie：一次慢了几秒的探测不能拿响应里的
+      // 旧票据去覆盖这期间刚登录进来的新会话。
+      //
+      // 4 秒而不是默认的 8 秒：这条请求就排在首帧前面（渲染层 `init()` 是
+      // `await refreshAuth()` 之后才进首页），网通的时候 300ms 就回来了，真
+      // 卡住的只会是断网 / 被风控 —— 那种情况下用户宁可看到界面，也不愿意
+      // 对着空窗口等满 8 秒。
+      const acct = await ne.account({ timeoutMs: 4000 });
+      // 检查期间换了账号，这份结果属于上一个账号，直接丢弃。
+      if (ne.cookies.get('MUSIC_U') !== token) return;
+      // 服务端明确答「这份票据没有账号」，才把本地登录态清掉。
+      if (!acct.loggedIn) clearAuthState();
+    } catch { /* 网络 / 超时 / 风控异常：保留 Cookie 与上次资料，下次可重试 */ }
+  })().finally(() => {
+    if (authCheck === check) authCheck = null;
+  });
+  authCheck = check;
+  return check.promise;
+}
+
+/**
+ * 自检当前账号，必要时跟着换号重来。
+ *
+ * 一轮检查跑着的时候用户可能刚登上另一个号（浏览器登录、粘贴 Cookie、
+ * 二维码），此时那份结果已经作废。这里循环到「检查过的票据就是当下手里
+ * 这份」为止，最多三轮，避免有人在登录弹窗里反复切换时把主进程拖住。
+ */
+async function verifyCurrentAccount() {
+  for (let round = 0; round < 3; round++) {
+    if (!ne.isLoggedIn) return;
+    const token = ne.cookies.get('MUSIC_U');
+    // 刚登录完的那份资料就是当前账号的，不用再问一次。
+    if (ne.profile) return;
+    await ensureAccountCheck(token);
+    if (ne.cookies.get('MUSIC_U') !== token && ne.isLoggedIn) continue;
+    return;
+  }
 }
 
 /**
@@ -281,7 +371,8 @@ async function applyCookieLogin(cookieStr) {
   ne.setCookieString(cookieStr);
   let verified = false;
   try {
-    const acct = await ne.account();
+    // 这条路径要收 Set-Cookie：服务端会顺带刷新 MUSIC_U / NMTID，登录后得留着。
+    const acct = await ne.account({ absorb: true });
     verified = !!(acct && acct.profile);
   } catch { /* unverified — treated as a failed login below */ }
   const ok = verified && ne.isLoggedIn;
@@ -290,11 +381,7 @@ async function applyCookieLogin(cookieStr) {
     config.profile = ne.profile;
     saveConfig();
   } else {
-    config.cookie = '';
-    config.profile = null;
-    ne.cookies.clear();
-    ne.profile = null;
-    saveConfig();
+    clearAuthState();
   }
   return {
     ok,
@@ -1085,29 +1172,20 @@ function registerIpc() {
     }
   });
 
-  // Restoring a cookie from disk only puts MUSIC_U back in the jar — the profile
-  // is not stored in the cookie, so `ne.profile` stays null until somebody asks
-  // the account endpoint. Without this the renderer received loggedIn:true
-  // together with uid:null, loadLibrary() bailed out on the missing uid, and
-  // every page still claimed the user was logged out.
+  // 启动恢复 Cookie 后先验证账号，再把状态交给界面加载歌单和自动签到。
+  // 仅查询 account；断网、超时、风控或服务异常时保留现有登录态。
   ipcMain.handle('auth:state', async () => {
-    if (ne.isLoggedIn && !ne.profile) {
-      try { await ne.account(); } catch { /* offline — keep cookie, retry next call */ }
-    }
-    // Cache the profile on disk as well. If the account call above failed because
-    // the machine is offline, a null uid would reproduce the original "登录后查看"
-    // symptom on every page, so fall back to the last profile we saw. Note we do
-    // NOT write the cached value into ne.profile: that would make the guard above
-    // believe the profile is already fresh and stop retrying the account call.
-    if (ne.profile) {
+    await verifyCurrentAccount();
+    if (!ne.isLoggedIn && (config.cookie || config.profile || ne.profile)) clearAuthState();
+    if (ne.isLoggedIn && ne.profile) {
       if (JSON.stringify(ne.profile) !== JSON.stringify(config.profile)) {
         config.profile = ne.profile;
         saveConfig();
       }
     }
-    const profile = ne.profile || config.profile || null;
-    // QR and phone logins absorb fresh cookies from Set-Cookie, but nothing in
-    // those paths writes them to disk, so a restart lost the session entirely.
+    // 离线时使用上次资料展示，但不回填 ne.profile，以便下次再验证。
+    const profile = ne.isLoggedIn ? (ne.profile || config.profile || null) : null;
+    // QR 和手机登录会更新 Cookie，状态查询时同步持久化。
     if (ne.isLoggedIn) {
       const fresh = ne.exportCookie();
       if (fresh && fresh !== config.cookie) { config.cookie = fresh; saveConfig(); }
@@ -1125,11 +1203,7 @@ function registerIpc() {
   ipcMain.handle('auth:setCookie', async (_e, cookieStr) => applyCookieLogin(cookieStr));
 
   ipcMain.handle('auth:clearCookie', () => {
-    ne.cookies.clear();
-    ne.profile = null;
-    config.cookie = '';
-    config.profile = null;
-    saveConfig();
+    clearAuthState();
     return { ok: true };
   });
 
@@ -1828,6 +1902,8 @@ if (!app.requestSingleInstanceLock()) {
     webSession.destroy();
     stopDrivePoll();
     webDriver.close().catch(() => {});
+    // 清登录态、改设置都是 250ms 防抖落盘的，退出这一下不 flush 就会丢。
+    flushConfig();
   });
 }
 
