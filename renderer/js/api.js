@@ -57,31 +57,52 @@
      */
     async cached(key, ttl, fn) {
       const now = Date.now();
+      api._pruneCache(now);
       const hit = api._cache.get(key);
-      if (hit && now - hit.t < ttl) return hit.v;
+      if (hit && now - hit.t < ttl) {
+        // Preserve hot entries while allowing old pages to age out naturally.
+        api._cache.delete(key);
+        api._cache.set(key, hit);
+        return hit.v;
+      }
+      if (hit) api._cache.delete(key);
 
       const inflight = api._inflight.get(key);
       if (inflight) return inflight;
 
-      const p = (async () => {
-        try {
-          const v = await fn();
-          if (ttl > 0) api._cache.set(key, { v, t: Date.now() });
+      const p = Promise.resolve().then(fn).then((v) => {
+          if (ttl > 0) {
+            // A bounded LRU is only a safety net; normal use remains governed by
+            // the original per-endpoint TTLs and concurrent requests still coalesce.
+            const previous = api._cache.get(key);
+            if (previous) api._cache.delete(key);
+            while (api._cache.size >= api._cacheMax) {
+              api._cache.delete(api._cache.keys().next().value);
+            }
+            api._cache.set(key, { v, t: Date.now(), ttl });
+          }
           return v;
-        } finally {
-          api._inflight.delete(key);
-        }
-      })();
+        }).finally(() => {
+          if (api._inflight.get(key) === p) api._inflight.delete(key);
+        });
       api._inflight.set(key, p);
       return p;
     },
 
     _cache: new Map(),
     _inflight: new Map(),
+    // The current view and recently visited pages stay hot; older entries are
+    // already TTL-expired and rebuilding them on demand is the existing behavior.
+    _cacheMax: 128,
+    _pruneCache(now = Date.now()) {
+      for (const [key, entry] of api._cache) {
+        if (now - entry.t >= entry.ttl) api._cache.delete(key);
+      }
+    },
 
     invalidate(prefix) {
       if (!prefix) { api._cache.clear(); return; }
-      for (const k of [...api._cache.keys()]) {
+      for (const k of api._cache.keys()) {
         if (k.startsWith(prefix)) api._cache.delete(k);
       }
     },
@@ -300,6 +321,11 @@
     /** 逃生口：直接调用白名单方法（不缓存、不包装） */
     raw(method, ...args) { return api.raw(method, ...args); },
   };
+
+  // 页面不再发请求时也及时释放过期结果；保留原 TTL 和所有热缓存。
+  // 单次最多遍历 128 项，后台计时器沿用浏览器节流，不干预播放时序。
+  const cacheSweep = global.setInterval(() => api._pruneCache(), 30000);
+  global.addEventListener('unload', () => global.clearInterval(cacheSweep), { once: true });
 
   global.api = api;
   global.svc = svc;

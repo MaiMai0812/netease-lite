@@ -73,6 +73,8 @@ class WebDriver {
     this._painted = false;      // 外壳登录卡片是否已经渲染出「选择其他登录模式」
     this._entered = false;      // 是否已经点进「手机号登录」表单
     this.seq = 0;
+    this._opening = null;
+    this.openGeneration = 0;
   }
 
   /** 兼容旧探针脚本的只读别名。 */
@@ -136,11 +138,26 @@ class WebDriver {
   /** 打开（或复用）隐藏的驱动窗口。就绪判据是「登录卡片真的画出来了」。 */
   async open(senderWebContents) {
     if (senderWebContents) this.sender = senderWebContents;
+    // 启动预热与用户打开登录页可同时发生，共用建窗过程，避免孤儿 renderer。
+    if (this._opening) return this._opening;
+    const generation = this.openGeneration;
+    const task = this._open(generation);
+    this._opening = task;
+    try {
+      return await task;
+    } finally {
+      if (this._opening === task) this._opening = null;
+    }
+  }
+
+  async _open(generation) {
+    const active = () => generation === this.openGeneration;
     this.lastLoadError = null;
 
     if (this.win && !this.win.isDestroyed()) {
       // 已经停在手机号表单上：直接回，这条路径是毫秒级。
       const p = await this.probe();
+      if (!active()) return { ok: false, cancelled: true };
       if (p && (p.hasPhone || p.hasCode)) return { ok: true, reused: true, fast: true };
       if (this.shellFrame && !this.shellFrame.detached) {
         // 窗口还在、外壳也认到了，但没进表单：交给 ensurePhoneForm 补点，
@@ -166,6 +183,7 @@ class WebDriver {
       try { await driveSession.setProxy({ mode: 'direct' }); } catch { /* 老版本忽略 */ }
       // 上一次登录留下的票据会让 `#/login` 直接跳首页，登录卡片就不出现了。
       await this._clearLoginCookies();
+      if (!active()) return { ok: false, cancelled: true };
 
       const win = new BrowserWindow({
         width: 1024,
@@ -184,6 +202,8 @@ class WebDriver {
       win.setMenuBarVisibility(false);
       win.webContents.setUserAgent(UA);
       win.on('closed', () => {
+        // A late close event from a replaced window must not clear new-session state.
+        if (this.win !== win) return;
         this.win = null;
         this.dbg = null;
         this._resetFrames();
@@ -209,6 +229,7 @@ class WebDriver {
     // 实测外壳 frame 480ms 就存在，但正文里要到 2.8 秒才出现「选择其他登录模式」，
     // 早一步点那颗链接必然点空（_probe/probe-fm7.log）。
     const ready = await this._waitShell(9000);
+    if (!active()) return { ok: false, cancelled: true };
     if (!ready.ok) {
       const le = this.lastLoadError;
       const why = le
@@ -781,6 +802,9 @@ class WebDriver {
   }
 
   async close() {
+    // Invalidate in-progress open/warm work before destroying its renderer.
+    this.openGeneration++;
+    this._opening = null;
     try { if (this.dbg && this.dbg.isAttached()) this.dbg.detach(); } catch { /* ignore */ }
     this.dbg = null;
     this._resetFrames();

@@ -39,6 +39,7 @@ class WebSession {
   constructor() {
     this.win = null;
     this.ready = null;
+    this.generation = 0;
     /** ready 之后页面是否还活着（窗口被关掉就要重建）。 */
     this.alive = false;
   }
@@ -54,12 +55,30 @@ class WebSession {
    * 只做一次；并发调用共享同一个 Promise。窗口被销毁后（`closed`）下次调用会重建。
    */
   async _ensure() {
-    if (this.ready && this.alive) return this.ready;
-    this.ready = this._boot();
-    return this.ready;
+    if (this.ready) return this.ready;
+    const generation = this.generation;
+    const task = this._boot(generation);
+    this.ready = task;
+    try {
+      return await task;
+    } catch (e) {
+      if (this.ready === task) {
+        this.ready = null;
+        const failedWindow = this.win;
+        this.win = null;
+        this.alive = false;
+        if (failedWindow && !failedWindow.isDestroyed()) {
+          try { failedWindow.destroy(); } catch { /* ignore */ }
+        }
+      }
+      throw e;
+    } finally {
+      if (this.ready === task && generation !== this.generation) this.ready = null;
+    }
   }
 
-  async _boot() {
+  async _boot(generation = this.generation) {
+    const active = () => generation === this.generation;
     // 这个后台会话必须直连。
     //
     // 踩过的坑：Windows 的「系统代理 / PAC」对 Electron 是全局生效的。用户机器上
@@ -68,6 +87,7 @@ class WebSession {
     // 3 秒变成 55 秒，用户看到的就是「点获取验证码一直转圈」。music.163.com 本来
     // 就在国内，直连最快也最稳。
     try { await session.fromPartition(PARTITION).setProxy({ mode: 'direct' }); } catch { /* ignore */ }
+    if (!active()) return null;
 
     const win = new BrowserWindow({
       width: 1280,
@@ -91,6 +111,7 @@ class WebSession {
     this.win = win;
     this.alive = true;
     win.on('closed', () => {
+      if (this.win !== win) return;
       this.alive = false;
       this.win = null;
       this.ready = null;
@@ -105,6 +126,11 @@ class WebSession {
       setTimeout(() => done(false), 30000);
     });
 
+    if (!active() || win.isDestroyed()) {
+      if (!win.isDestroyed()) { try { win.destroy(); } catch { /* ignore */ } }
+      throw new Error('网页会话已关闭');
+    }
+
     if (!loaded) {
       // 页面没起来也把窗口留着：下次调用会重试 loadURL，而不是重建整个会话
       // （重建会丢 cookie，反而更差）。
@@ -114,6 +140,10 @@ class WebSession {
 
     // 首页是 SPA：`did-finish-load` 之后还要等它把 WM_NI / sDeviceId 那批指纹写完。
     await this._waitForFingerprint(12000);
+    if (!active() || win.isDestroyed()) {
+      if (!win.isDestroyed()) { try { win.destroy(); } catch { /* ignore */ } }
+      throw new Error('网页会话已关闭');
+    }
     return win;
   }
 
@@ -363,6 +393,7 @@ class WebSession {
 
   /** 关掉隐藏窗口（退出时调用，避免留下孤儿进程）。 */
   destroy() {
+    this.generation++;
     this.alive = false;
     this.ready = null;
     const w = this.win;

@@ -1933,10 +1933,16 @@
       this.switchLoginTab(tab);
     },
 
-    closeLogin() {
+    closeLogin(authenticated = false) {
       $('#loginModal').hidden = true;
       if (this._stopWebCool) this._stopWebCool();
       this.stopQrPoll();
+      // 只是关弹窗时保留验证码会话，重新打开后仍能提交刚收到的短信。
+      if (!authenticated) return;
+      this._driveReady = null;
+      this._driveGeneration = (this._driveGeneration || 0) + 1;
+      if (global.ne?.auth?.driveClose) global.ne.auth.driveClose(true).catch(() => {});
+      if (global.ne?.auth?.webLoginClose) global.ne.auth.webLoginClose().catch(() => {});
     },
 
     // ============================================================
@@ -2313,7 +2319,7 @@
           }
           await this.applyAuth(st);
           U.toastOk('登录成功');
-          this.closeLogin();
+          this.closeLogin(true);
           this.go('daily');
         } catch (e) {
           err.textContent = api.explain(e);
@@ -2351,6 +2357,7 @@
         // 已 resolve 的 promise（里面写着 ok:true），于是我们对着一个**已经被关掉**
         // 的窗口填手机号 —— 填不进去，界面只能报「没找到手机号输入框」。
         this._driveReady = null;
+        this._driveGeneration = (this._driveGeneration || 0) + 1;
       } else if (global.ne?.auth?.driveOpen) {
         // 进这个页签就把驱动窗口准备好（后台加载官方页面，约 10 秒）
         this.openDrive().catch(() => {});
@@ -2367,21 +2374,32 @@
     async openDrive() {
       const err = $('#webErr');
       if (this._driveReady) return this._driveReady;
+      const generation = this._driveGeneration || 0;
       err.textContent = '';
-      this._driveReady = (async () => {
-        const r = await global.ne.auth.driveOpen();
+      const task = Promise.resolve().then(() => global.ne.auth.driveOpen()).then((r) => {
+        // 旧弹窗的异步结果既不覆盖新任务，也不向已经关闭的弹窗写报错。
+        if (generation !== (this._driveGeneration || 0)) return null;
         if (!r || !r.ok) {
-          this._driveReady = null;
+          if (r && r.cancelled) return null;
           const why = (r && r.message) || '官方登录页没打开';
-          // 代理 / DNS / 断网都长这样：报清楚，别让用户以为是自己网速慢。
           err.textContent = /打不开|ERR_|timeout|超时/i.test(why)
             ? '官方登录页打不开（' + why + '）。检查一下系统代理或网络后重试。'
             : '加载失败：' + why;
           return null;
         }
         return r;
-      })();
-      return this._driveReady;
+      }).catch((e) => {
+        if (generation === (this._driveGeneration || 0)) {
+          const why = (e && e.message) || String(e);
+          err.textContent = '加载失败：' + why;
+        }
+        return null;
+      }).then((result) => {
+        if (!result && this._driveReady === task) this._driveReady = null;
+        return result;
+      });
+      this._driveReady = task;
+      return task;
     },
 
     initDriveLogin() {
@@ -2722,7 +2740,7 @@
       this.stopQrPoll();
       const st = await global.ne.auth.state();
       await this.applyAuth(st);
-      this.closeLogin();
+      this.closeLogin(st.loggedIn);
       U.toastOk('登录成功，欢迎回来');
       this.go('daily');
     },

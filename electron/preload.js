@@ -89,7 +89,7 @@ contextBridge.exposeInMainWorld('ne', {
     driveCaptchaShot: (box) => ipcRenderer.invoke('auth:driveCaptchaShot', box),
     driveFillCode: (c) => ipcRenderer.invoke('auth:driveFillCode', c),
     driveLogin: () => ipcRenderer.invoke('auth:driveLogin'),
-    driveClose: () => ipcRenderer.invoke('auth:driveClose'),
+    driveClose: (afterLogin = false) => ipcRenderer.invoke('auth:driveClose', afterLogin),
     /** 把滑块上的鼠标动作透传到隐藏窗口：`{type:'down'|'move'|'up', x, y}` */
     drivePointer: (ev) => ipcRenderer.invoke('auth:drivePointer', ev),
   },

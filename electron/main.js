@@ -80,7 +80,7 @@ const ne = new Netease();
  * `WM_NIKE` 这些由页面 JS 生成的指纹都补不出来，TLS 指纹也不一样 —— 于是拿到的
  * 一直是 4 位码（见 `api/endpoints.js` 的 `sendCaptcha`）。
  *
- * 只在真正发码 / 验证码登录时才创建窗口，登录完就闲置，不占用户注意力。
+ * 只在备用通道发码 / 验证码登录时创建窗口，确认登录后释放。
  */
 const webSession = new WebSession();
 ne.attachWebSession(webSession);
@@ -111,15 +111,19 @@ const webDriver = new WebDriver();
 
 /** 轮询驱动会话里的 MUSIC_U，登录成功后把整段 cookie 交给主进程。 */
 let drivePoll = null;
+let drivePollGeneration = 0;
 function startDrivePoll() {
   stopDrivePoll();
+  const generation = drivePollGeneration;
   drivePoll = setInterval(async () => {
     try {
       const ck = await webDriver.cookies();
+      if (generation !== drivePollGeneration) return;
       if (ck && ck.MUSIC_U) {
         stopDrivePoll();
         const str = Object.entries(ck).map(([k, v]) => `${k}=${v}`).join('; ');
         const r = await applyCookieLogin(str);
+        if (r.ok) closeDrive().catch(() => {});
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('auth:webLoginResult', r);
         }
@@ -128,44 +132,62 @@ function startDrivePoll() {
   }, 1200);
 }
 function stopDrivePoll() {
+  drivePollGeneration++;
   if (drivePoll) { clearInterval(drivePoll); drivePoll = null; }
 }
 
-/**
- * 预热驱动窗口。
- *
- * 早先这一步是「用户点开登录弹窗、再点获取验证码」时才做的：建隐藏窗口 → 加载
- * 官方登录页 → 等 8 秒 → 找 frame → 三步点进手机号表单。用户看到的就是「点
- * 获取验证码之后转圈十几秒」（用户 m03089 报的正是这个）。
- *
- * 现在改成**应用一启动就在后台悄悄跑**，等用户真去登录时，驱动早就停在手机号
- * 表单上了，点一下发码基本是秒回。
- *
- * 全程 `show:false` 的隐藏窗口，不抢焦点、不上任务栏；失败也不打扰用户。
- *
- * ⚠️ 这个函数**只由启动时那一次调用驱动**（以及 `auth:driveWarm`）。用户真正点
- * 「获取验证码」时不走它 —— `webDriver.open()` 自己幂等，串进预热只会让操作排队。
- */
+// A close waits only for work that had already started. A new open waits for
+// that close, rather than queuing behind unrelated warm-up work. Capture the
+// previous close promise by value to keep rapid close/open/close acyclic.
+let driveLifecycleGeneration = 0;
+let driveClosePromise = Promise.resolve();
 let driveWarm = null;
+const driveTasks = new Set();
+const DRIVE_CANCELLED = { ok: false, cancelled: true, message: '登录窗口已关闭' };
+function runDriveTask(work) {
+  const generation = driveLifecycleGeneration;
+  const closing = driveClosePromise;
+  const active = () => generation === driveLifecycleGeneration;
+  const task = (async () => {
+    await closing;
+    if (!active()) return DRIVE_CANCELLED;
+    const result = await work(active);
+    return active() ? result : DRIVE_CANCELLED;
+  })();
+  driveTasks.add(task);
+  const settled = () => { driveTasks.delete(task); };
+  task.then(settled, settled);
+  return task;
+}
+function closeDrive() {
+  stopDrivePoll();
+  driveLifecycleGeneration++;
+  driveWarm = null;
+  const closing = driveClosePromise;
+  const pending = [...driveTasks];
+  driveClosePromise = Promise.allSettled([closing, ...pending]).then(() => webDriver.close());
+  return driveClosePromise;
+}
+
+/** 未登录启动和打开登录页签时预热，保留原有的快速发码路径。 */
 function warmDrive() {
   if (driveWarm) return driveWarm;
-  driveWarm = (async () => {
+  const task = runDriveTask(async (active) => {
     try {
       const r = await webDriver.open();
-      // 页面没加载出来（代理/DNS/断网）就别往下点按钮了：让调用方拿到原因，
-      // 并且把这次预热作废，下次点击能重新来一遍。
-      if (r && r.ok === false) {
-        driveWarm = null;
-        return { ok: false, message: r.message || '官方登录页打不开' };
-      }
-      await webDriver.ensurePhoneForm();
-      return { ok: true };
+      if (!active()) return DRIVE_CANCELLED;
+      if (r && r.ok === false) return r;
+      const form = await webDriver.ensurePhoneForm();
+      return form && form.ok === false ? form : { ok: true };
     } catch (e) {
-      driveWarm = null; // 失败允许下次重试
       return { ok: false, message: String((e && e.message) || e) };
     }
-  })();
-  return driveWarm;
+  });
+  driveWarm = task;
+  task.then((result) => {
+    if (driveWarm === task && !result.ok) driveWarm = null;
+  });
+  return task;
 }
 
 // 皮肤 id → 窗口首帧底色。加皮肤时这里要跟着加，否则冷启动会闪一下经典黑的深灰。
@@ -616,7 +638,32 @@ function createWindow() {
 // ---------------------------------------------------------------- image proxy
 
 const imgCache = new Map(); // url -> { type, data }
-const IMG_CACHE_MAX = 400;
+// Image size varies from tiny 40 KB avatars to multi-megabyte covers. Keep an LRU
+// by actual payload bytes rather than a count so a few large images cannot quietly
+// pin hundreds of MB in the main process. Oversized images still return normally;
+// they simply bypass this opportunistic cache.
+const IMG_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+const IMG_CACHE_MAX_ENTRIES = 400;
+let imgCacheBytes = 0;
+const imgInflight = new Map();
+
+function cacheImage(url, entry) {
+  const bytes = entry.data.byteLength;
+  if (bytes > IMG_CACHE_MAX_BYTES) return;
+  const previous = imgCache.get(url);
+  if (previous) {
+    imgCache.delete(url);
+    imgCacheBytes -= previous.data.byteLength;
+  }
+  while (imgCache.size && (imgCache.size >= IMG_CACHE_MAX_ENTRIES || imgCacheBytes + bytes > IMG_CACHE_MAX_BYTES)) {
+    const oldest = imgCache.keys().next().value;
+    const removed = imgCache.get(oldest);
+    imgCache.delete(oldest);
+    imgCacheBytes -= removed.data.byteLength;
+  }
+  imgCache.set(url, entry);
+  imgCacheBytes += bytes;
+}
 
 async function fetchImage(rawUrl) {
   // The API hands back a mix of http:// and https:// CDN URLs. Electron's
@@ -626,21 +673,32 @@ async function fetchImage(rawUrl) {
   if (imgCache.has(url)) {
     const hit = imgCache.get(url);
     imgCache.delete(url);
-    imgCache.set(url, hit); // LRU bump
+    imgCache.set(url, hit); // LRU bump; byte accounting unchanged
     return hit;
   }
-  const res = await net.fetch(url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      Referer: 'https://music.163.com/',
-    },
-  });
-  if (!res.ok) throw new Error('image HTTP ' + res.status);
-  const buf = Buffer.from(await res.arrayBuffer());
-  const entry = { type: res.headers.get('content-type') || 'image/jpeg', data: buf };
-  if (imgCache.size >= IMG_CACHE_MAX) imgCache.delete(imgCache.keys().next().value);
-  imgCache.set(url, entry);
-  return entry;
+  // A grid can request the same avatar/cover in adjacent frames. Share the
+  // in-flight network fetch so concurrent misses don't briefly multiply buffers.
+  const pending = imgInflight.get(url);
+  if (pending) return pending;
+  const task = (async () => {
+    const res = await net.fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        Referer: 'https://music.163.com/',
+      },
+    });
+    if (!res.ok) throw new Error('image HTTP ' + res.status);
+    const buf = Buffer.from(await res.arrayBuffer());
+    const entry = { type: res.headers.get('content-type') || 'image/jpeg', data: buf };
+    cacheImage(url, entry);
+    return entry;
+  })();
+  imgInflight.set(url, task);
+  try {
+    return await task;
+  } finally {
+    if (imgInflight.get(url) === task) imgInflight.delete(url);
+  }
 }
 
 function registerImageProtocol() {
@@ -1225,22 +1283,19 @@ function registerIpc() {
   });
 
   // ---- 驱动登录（B 方案）：官方页面在后台跑，界面我们画 ----
-  ipcMain.handle('auth:driveOpen', async () => {
+  ipcMain.handle('auth:driveOpen', () => runDriveTask(async (active) => {
     try {
-      // 直接 `open()`：它是幂等的（窗口在就复用，毫秒级），自己就会等到登录卡片
-      // 画出来。以前这里先 `await warmDrive()` 再 `open()`，等于把用户的操作排在
-      // 后台预热后面 —— 冷启动那十几秒有一半是这么白等的。
+      // 不排在预热后面，只等待上一次窗口销毁；现有窗口仍然毫秒级复用。
       const r = await webDriver.open();
-      if (r && r.ok === false) {
-        return { ok: false, message: r.message || '官方登录页打不开' };
-      }
+      if (!active()) return DRIVE_CANCELLED;
+      if (r && r.ok === false) return { ok: false, message: r.message || '官方登录页打不开' };
       startDrivePoll();
       const ef = await webDriver.ensurePhoneForm();
       return { ok: ef.ok, probe: ef.probe, steps: ef.steps };
     } catch (e) {
       return { ok: false, message: String((e && e.message) || e) };
     }
-  });
+  }));
   // 登录弹窗一打开就调它：只热身，不阻塞 UI，也不管成不成功。
   ipcMain.handle('auth:driveWarm', () => {
     warmDrive();
@@ -1257,23 +1312,26 @@ function registerIpc() {
   // 注意这里**不再先 await warmDrive()**：预热是个长任务（要等整页 + 点进表单），
   // 而 `webDriver.open()` 自己就是幂等的、复用窗口时是毫秒级。把两者串起来等于
   // 让用户替预热排队 —— 上一版「卡发送中」有很大一块就是排在这儿。
-  ipcMain.handle('auth:driveFillPhone', async (_e, phone, cc) => {
+  ipcMain.handle('auth:driveFillPhone', (_e, phone, cc) => runDriveTask(async (active) => {
     const revive = async () => {
       try {
+        if (!active()) return false;
         if (!webDriver.isOpen()) {
           const r = await webDriver.open();
-          if (r && r.ok === false) return false;
+          if (!active() || (r && r.ok === false)) return false;
           startDrivePoll();
         }
         await webDriver.ensurePhoneForm();
-        return webDriver.isOpen();
+        return active() && webDriver.isOpen();
       } catch { return false; }
     };
     try {
       const r = await webDriver.fillPhone(phone, cc);
+      if (!active()) return DRIVE_CANCELLED;
       if (r && r.ok) return r;
-      await revive();
+      if (!(await revive())) return active() ? r : DRIVE_CANCELLED;
       const ef = await webDriver.ensurePhoneForm();
+      if (!active()) return DRIVE_CANCELLED;
       if (ef && ef.probe && (ef.probe.hasPhone || ef.probe.hasCode)) {
         const r2 = await webDriver.fillPhone(phone, cc);
         if (r2 && r2.ok) return r2;
@@ -1281,27 +1339,27 @@ function registerIpc() {
       }
       return r;
     } catch (e) {
+      if (!active()) return DRIVE_CANCELLED;
       const back = await revive();
       if (back) {
         try {
-          const r3 = await webDriver.fillPhone(phone, cc);
-          if (r3 && r3.ok) return r3;
-          return r3;
+          return await webDriver.fillPhone(phone, cc);
         } catch (e2) {
           return { ok: false, message: String((e2 && e2.message) || e2) };
         }
       }
       return { ok: false, message: String((e && e.message) || e) };
     }
-  });
-  ipcMain.handle('auth:driveSendCode', () => webDriver.sendCode());
-  ipcMain.handle('auth:driveCaptcha', () => webDriver.captcha());
-  ipcMain.handle('auth:driveCaptchaShot', (_e, box) => webDriver.captchaShot(box));
-  ipcMain.handle('auth:driveFillCode', (_e, code) => webDriver.fillCode(code));
-  ipcMain.handle('auth:driveLogin', () => webDriver.login());
-  ipcMain.handle('auth:driveClose', async () => {
-    stopDrivePoll();
-    await webDriver.close();
+  }));
+  ipcMain.handle('auth:driveSendCode', () => runDriveTask(() => webDriver.sendCode()));
+  ipcMain.handle('auth:driveCaptcha', () => runDriveTask(() => webDriver.captcha()));
+  ipcMain.handle('auth:driveCaptchaShot', (_e, box) => runDriveTask(() => webDriver.captchaShot(box)));
+  ipcMain.handle('auth:driveFillCode', (_e, code) => runDriveTask(() => webDriver.fillCode(code)));
+  ipcMain.handle('auth:driveLogin', () => runDriveTask(() => webDriver.login()));
+  ipcMain.handle('auth:driveClose', async (_e, afterLogin) => {
+    // 备用验证码通道也会用到隐藏窗口；切页签时要保留它，确认登录后才释放。
+    if (afterLogin === true && ne.isLoggedIn) webSession.destroy();
+    await closeDrive();
     return { ok: true };
   });
 
@@ -1877,15 +1935,12 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     createWindow();
 
-    // 主界面出来之后，后台悄悄把官方登录页的驱动窗口热起来。
-    // 不阻塞启动，失败也不打扰用户（用户真去登录时还会再试一次）。
-    //
-    // 500ms 就动手：官方登录页要 3~4 秒才把外壳 frame 建好、再花 ~2 秒点到手机号
-    // 表单，用户从看到界面到点「获取验证码」通常要 3 秒以上。以前拖到 4 秒才开始
-    // 预热，用户手快一点就撞上冷路径 —— 实测要等 6~7 秒，界面上就是「发送中…」一直转。
-    //
-    // 不能更早了：再往前就会和主窗口的首帧抢 CPU / 网络，启动那一秒会明显变卡。
-    setTimeout(() => { warmDrive(); }, 500);
+    // 未登录仍沿用 500ms 预热，保留快速发码；已有账号无需常驻登录网页。
+    // 若用户已主动关闭/切走登录页签，启动定时器也不能把窗口重新拉起来。
+    const startupDriveGeneration = driveLifecycleGeneration;
+    setTimeout(() => {
+      if (!ne.isLoggedIn && startupDriveGeneration === driveLifecycleGeneration) warmDrive();
+    }, 500);
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
