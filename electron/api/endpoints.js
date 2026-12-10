@@ -915,7 +915,15 @@ class Netease extends NeteaseClient {
     } catch {
       got = null;
     }
-    if (!got) return info;
+    if (!got) {
+      // 换源没成。**别把原因丢掉**：1.2.0～1.2.3 这里就是直接 return info，
+      // 于是「所有换源接口都挂了」和「这首歌本来就没音源」在界面上长得一模一样
+      // （都是「需要会员或付费」），排障时完全看不出是哪一层的问题。
+      // 现在带上标记，播放器与下载队列能把两种情况说清楚。
+      return info && typeof info === 'object'
+        ? { ...info, unblockTried: true, unblockSource: null }
+        : info;
+    }
 
     return {
       ...info,
@@ -933,6 +941,9 @@ class Netease extends NeteaseClient {
       level: got.type === 'flac' ? 'lossless' : 'exhigh',
       playable: true,
       src: 'unblock',
+      unblockTried: true,
+      // 这一版有多个源，界面/日志要能看出是哪一条给的
+      unblockSource: got.source || null,
     };
   }
 

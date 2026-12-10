@@ -535,7 +535,14 @@
             return;
           }
           // 服务端答了、但 url 为空：付费 / 无版权 / 下架
-          const why = info && info.fee === 1 ? '需要会员或付费' : '暂无版权或已下架';
+          //
+          // 换源开着的（默认就是开的）要区分两种情况，否则用户只会看到一句
+          // 「需要会员或付费」，而设置里那个开关明明是开的 —— 1.2.0～1.2.3
+          // 换源接口整体 521 的那段时间，所有人看到的就是这句。
+          const tried = !!(info && info.unblockTried);
+          const why = info && info.fee === 1
+            ? (tried ? '需要会员或付费，换源也没找到这首的可用音频' : '需要会员或付费')
+            : (tried ? '暂无版权或已下架，换源也没找到这首的可用音频' : '暂无版权或已下架');
           U.toastErr(`「${song.name}」${why}`);
           this.loading = false;
           store.emit('player:state', { loading: false });
