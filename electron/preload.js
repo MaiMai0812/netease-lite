@@ -139,6 +139,22 @@ contextBridge.exposeInMainWorld('ne', {
 
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
 
+  // ---------------------------------------------------------------- 检查更新（1.2.5）
+  /**
+   * 版本号从 GitHub 的 latest release 取；下载走**增量**：只拿该 tag 的源码包
+   * （几 MB），解压后覆盖 resources/app 里的 electron / renderer / scripts /
+   * package.json，data（登录态、索引、下载历史）原样保留，然后自动重启。
+   */
+  update: {
+    check: () => ipcRenderer.invoke('update:check'),
+    download: (tag) => ipcRenderer.invoke('update:download', { tag }),
+    onProgress: (cb) => {
+      const h = (_e, payload) => cb(payload);
+      ipcRenderer.on('update:progress', h);
+      return () => ipcRenderer.removeListener('update:progress', h);
+    },
+  },
+
   // ---------------------------------------------------------------- 下载（第 5 点）
 
   /**

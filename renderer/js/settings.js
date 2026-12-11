@@ -18,6 +18,9 @@
     commentBadge: true,     // 底栏评论按钮上的数量角标
     animations: true,       // 界面动效
     miniOnTop: true,        // 悬浮小窗始终置顶
+    // 关闭窗口时收进任务栏托盘（1.2.5）。默认关：关窗口就是退出，不留后台图标。
+    // 打开后只有「点了关闭、窗口收起」这一刻托盘才出现，窗口回来就撤掉。
+    trayOnClose: false,
     // 会员曲目换源（1.2.0）。**默认开**：这是本版本的主功能，藏在设置里等于
     // 没有 —— 1.2.0 首版把它做成默认关，结果用户下了会员曲还是报「暂无版权」，
     // 因为没人知道要去设置里拨一下。想听纯网易源的人可以自己关掉。
@@ -93,6 +96,7 @@
   const PAGES = [
     { id: 'play', label: '播放', icon: 'play' },
     { id: 'download', label: '下载', icon: 'download' },
+    { id: 'songsrc', label: '歌曲源', icon: 'radio' },
     { id: 'look', label: '外观', icon: 'palette' },
     { id: 'side', label: '侧边栏', icon: 'layers' },
     { id: 'about', label: '关于', icon: 'info' },
@@ -238,7 +242,193 @@
     },
 
     async save() {
-      await global.App.saveConfig({ settings: { ...this.values }, sideHidden: [...this.sideHidden] });
+      const settings = { ...this.values };
+      // 渠道列表没加载出来 / 被清空时不要往主进程写空数组 —— 主进程会回落到内置三源，
+      // 等于把用户自己加的渠道悄悄丢了。真正要保存时才带上。
+      if (!Array.isArray(settings.songSources) || !settings.songSources.length) delete settings.songSources;
+      await global.App.saveConfig({ settings, sideHidden: [...this.sideHidden] });
+    },
+
+    /**
+     * 换源渠道的首次显示值。**必须和 electron/api/unblock.js 的 BUILTIN_SOURCES 一致**
+     * （id / name / kind / url 全对得上）：这里只负责画出来，真正执行的是主进程那份。
+     */
+    defaultSources() {
+      return [
+        { id: 'gdstudio', name: 'GD Studio', kind: 'json', builtin: true, enabled: true, url: 'https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id={id}&br={br}' },
+        { id: 'injiahow', name: 'Injiahow（Meting）', kind: 'meting', builtin: true, enabled: true, url: 'https://api.injahow.cn/meting/?server=netease&type=url&id={id}' },
+        { id: 'qijieya', name: 'Qijieya（Meting）', kind: 'meting', builtin: true, enabled: true, url: 'https://api.qijieya.cn/meting/?server=netease&type=url&id={id}' },
+      ];
+    },
+
+    sources() {
+      return Array.isArray(this.values.songSources) && this.values.songSources.length
+        ? this.values.songSources
+        : this.defaultSources();
+    },
+
+    /** 从主进程拉一次渠道列表（进设置页时刷新，防止别处改过）。 */
+    async loadSources() {
+      try {
+        const cfg = await global.ne.config.get();
+        const list = cfg && cfg.settings && Array.isArray(cfg.settings.songSources) ? cfg.settings.songSources : null;
+        this.values.songSources = list && list.length ? list : this.defaultSources();
+      } catch {
+        if (!Array.isArray(this.values.songSources) || !this.values.songSources.length) {
+          this.values.songSources = this.defaultSources();
+        }
+      }
+      if (this.isOpen) this.render();
+    },
+
+    persistSources(list) {
+      this.values.songSources = list;
+      this.save();
+      this.render();
+    },
+
+    toggleSource(id) {
+      const list = this.sources().map((s) => (s.id === id ? { ...s, enabled: s.enabled === false } : s));
+      this.persistSources(list);
+    },
+
+    delSource(id) {
+      const list = this.sources().filter((s) => s.id !== id);
+      if (!list.length) return;
+      this.persistSources(list);
+      U.toastOk('已删除该渠道');
+    },
+
+    addSource() {
+      const q = (sel) => this._modal && this._modal.querySelector(sel);
+      const name = ((q('#setSrcName') || {}).value || '').trim();
+      const url = ((q('#setSrcUrl') || {}).value || '').trim();
+      const kind = ((q('#setSrcKind') || {}).value === 'json') ? 'json' : 'meting';
+      if (!/^https?:\/\//i.test(url)) { U.toastErr('先填一个 http(s) 地址'); return; }
+      if (!url.includes('{id}')) { U.toastErr('地址里要有 {id} 占位符（会替换成歌曲 id）'); return; }
+      const list = this.sources().slice();
+      let sid = 'custom-' + Date.now().toString(36);
+      while (list.some((s) => s.id === sid)) sid += 'x';
+      const fallback = '自定义 ' + (list.filter((s) => !s.builtin).length + 1);
+      list.push({ id: sid, name: name || fallback, kind, url, enabled: true, builtin: false });
+      this.persistSources(list);
+      U.toastOk('已添加渠道');
+    },
+
+    resetSources() {
+      this.persistSources(this.defaultSources());
+      U.toastOk('已恢复内置三源');
+    },
+
+    // ------------------------------------------------------- 检查更新（1.2.5）
+    /**
+     * 版本号从 GitHub 的 latest release 取；比当前新就弹窗显示更新说明。
+     * 下载是**增量**的：主进程只拉该 tag 的源码包（几 MB），覆盖 resources/app，
+     * data 不动，最后自动重启。进度通过 `ne.update.onProgress` 推回来。
+     */
+    async checkUpdate() {
+      U.toastOk('正在检查更新…');
+      try {
+        const r = await global.ne.update.check();
+        if (!r || !r.ok) { U.toastErr('检查更新失败' + (r && r.error ? '：' + r.error : '')); return; }
+        if (!r.newer) { U.toastOk('已是最新版本（v' + r.current + '）'); return; }
+        this.openUpdate(r);
+      } catch (e) {
+        U.toastErr('检查更新失败：' + (e && e.message ? e.message : e));
+      }
+    },
+
+    _ensureUpdateModal() {
+      if (this._updModal) return this._updModal;
+      const m = document.createElement('div');
+      m.id = 'updModal';
+      m.className = 'upd';
+      m.hidden = true;
+      m.innerHTML = `
+        <div class="upd-box" role="dialog" aria-modal="true" aria-label="检查更新">
+          <div class="upd-head">
+            <div class="upd-title">发现新版本 <b class="upd-ver"></b></div>
+            <button class="upd-x" data-upd="later" aria-label="关闭">×</button>
+          </div>
+          <div class="upd-notes"></div>
+          <div class="upd-progress" hidden>
+            <div class="upd-bar"><i></i></div>
+            <div class="upd-percent">0%</div>
+          </div>
+          <div class="upd-actions">
+            <button class="btn-side set-path-btn" data-upd="later">稍后再说</button>
+            <button class="btn-side set-path-btn upd-download" data-upd="download">下载并更新</button>
+          </div>
+        </div>`;
+      document.body.appendChild(m);
+      m.addEventListener('click', (e) => { if (e.target === m) this.closeUpdate(); });
+      m.querySelectorAll('[data-upd="later"]').forEach((b) => b.addEventListener('click', () => this.closeUpdate()));
+      m.querySelector('[data-upd="download"]').addEventListener('click', () => this.startUpdateDownload());
+      this._updModal = m;
+      return m;
+    },
+
+    openUpdate(info) {
+      const m = this._ensureUpdateModal();
+      this._updInfo = info || {};
+      // 发布说明是 Markdown，弹窗里用纯文本显示：去掉标题井号、加粗/行内代码标记，
+      // 保留换行和 `-` 列表，读起来比原样一堆 `**` 舒服。
+      const clean = (s) => String(s || '')
+        .replace(/\*\*(.+?)\*\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/^#{1,6}\s*/gm, '')
+        .trim();
+      m.querySelector('.upd-ver').textContent = 'v' + (info.latest || '');
+      m.querySelector('.upd-notes').textContent = clean(info.notes) || '（这个版本没有填写更新说明）';
+      const p = m.querySelector('.upd-progress');
+      p.hidden = true;
+      p.querySelector('.upd-bar i').style.width = '0%';
+      p.querySelector('.upd-percent').textContent = '0%';
+      m.querySelector('.upd-download').disabled = false;
+      m.hidden = false;
+    },
+
+    closeUpdate() {
+      if (this._updModal) this._updModal.hidden = true;
+      if (this._updOff) { this._updOff(); this._updOff = null; }
+    },
+
+    async startUpdateDownload() {
+      const m = this._updModal;
+      if (!m) return;
+      const info = this._updInfo || {};
+      if (!info.tag) { U.toastErr('缺少版本信息，请重新检查更新'); return; }
+      const btn = m.querySelector('.upd-download');
+      btn.disabled = true;
+      const p = m.querySelector('.upd-progress');
+      const bar = p.querySelector('.upd-bar i');
+      const pct = p.querySelector('.upd-percent');
+      p.hidden = false;
+      if (this._updOff) { this._updOff(); this._updOff = null; }
+      this._updOff = global.ne.update.onProgress((d) => {
+        if (!d) return;
+        if (d.phase === 'download') {
+          const v = d.total > 0 ? Math.min(100, Math.round((d.received / d.total) * 100)) : 0;
+          bar.style.width = v + '%';
+          pct.textContent = d.total > 0 ? v + '%' : (Math.round((d.received || 0) / 1024) + ' KB');
+        } else if (d.phase === 'extract') {
+          bar.style.width = '100%';
+          pct.textContent = '正在解压…';
+        } else if (d.phase === 'done') {
+          bar.style.width = '100%';
+          pct.textContent = '完成，正在重启…';
+        }
+      });
+      try {
+        const r = await global.ne.update.download(info.tag);
+        if (r && !r.ok) {
+          U.toastErr('更新失败：' + (r.error || '未知错误'));
+          btn.disabled = false;
+        }
+      } catch (e) {
+        U.toastErr('更新失败：' + (e && e.message ? e.message : e));
+        btn.disabled = false;
+      }
     },
 
     // ---------------------------------------------------------- 弹窗
@@ -261,10 +451,17 @@
         // 先判 .set-switch 会把 key 当成普通设置项写进 settings（历史 bug）。
         const side = e.target.closest('.set-side-toggle');
         if (side) { this.toggleSide(side.dataset.key); return; }
+        // 「歌曲源」每行的启用开关走 data-src-toggle，不能落进下面的 .set-switch
+        // 分支（那里会把 undefined 当成设置键写进 settings）。
+        const srcSw = e.target.closest('[data-src-toggle]');
+        if (srcSw) { this.toggleSource(srcSw.dataset.srcToggle); return; }
         const sw = e.target.closest('.set-switch');
         if (sw) { this.toggle(sw.dataset.key); return; }
         const link = e.target.closest('[data-act]');
-        if (link) this.act(link.dataset.act);
+        if (link) {
+          if (link.dataset.act === 'srcDel') { this.delSource(link.dataset.srcid); return; }
+          this.act(link.dataset.act);
+        }
       });
       modal.querySelector('#setPanes').addEventListener('change', (e) => {
         // 下载页的控件走 data-dlkey（写主进程的 config.download），
@@ -285,6 +482,7 @@
       // 缓存目录只有主进程知道，绑定时先拉一次，免得第一次打开设置页是空的
       this.loadCache();
       this.loadDownload();
+      this.loadSources();
     },
 
     open(page) {
@@ -295,6 +493,7 @@
       // 渲染用的是缓存值，进页面时再拉一次，防止用户在别处改过
       this.loadCache();
       this.loadDownload();
+      this.loadSources();
     },
 
     close() {
@@ -389,6 +588,9 @@
       if (name === 'refresh') this.refreshApp();
       if (name === 'dlDir') this.pickDlDir();
       if (name === 'dlDirReset') this.resetDlDir();
+      if (name === 'srcAdd') this.addSource();
+      if (name === 'srcReset') this.resetSources();
+      if (name === 'checkUpdate') this.checkUpdate();
       if (name === 'reset') {
         if (!confirm('恢复全部默认设置？（不会影响登录状态与歌单）')) return;
         this.values = { ...DEFAULTS };
@@ -532,7 +734,6 @@
         ${this.row('默认音质', '切换后正在播放的歌曲会立刻换流', `<select class="set-select" data-key="quality">${opts}</select>`)}
         ${this.row('启动时自动签到', '每天一次，静默完成', this.switchCtl('autoCheckin', this.get('autoCheckin')))}
         ${this.row('播放失败自动跳过', '连续多首失败时会暂停，避免刷完整个队列', this.switchCtl('autoSkip', this.get('autoSkip')))}
-        ${this.row('会员曲目换源播放', '会员/付费曲放不了时，改从第三方音源取同一首歌的音频来播。听到的不是网易的音频，换源失败时仍按原样报错', this.switchCtl('unblockVip', this.get('unblockVip')))}
         ${this.row('音乐淡出淡入', '切歌与暂停时做一小段音量斜坡，避免爆音', this.switchCtl('fade', this.get('fade')))}
         ${this.row('记住上一次播放进度', '下次启动时接着上次的进度继续播', this.switchCtl('rememberProgress', this.get('rememberProgress')))}
         ${this.row('启动时打开的页面', '应用启动后先展示哪一页；选「上次离开时的页面」就接着关机前那一页', this.startPageCtl())}
@@ -620,6 +821,59 @@
       </div>`;
     },
 
+    /**
+     * 「歌曲源」页（1.2.5）。
+     *
+     * 显示当前换源渠道（内置三源 + 用户自己加的），每行一个启用开关；自定义源可删除，
+     * 底部可以按地址模板添加新渠道。真正的执行在主进程 `electron/api/unblock.js`，
+     * 这里改完通过 `App.saveConfig({ settings: { songSources } })` 落盘并当场同步过去。
+     *
+     * 地址模板：`{id}` = 歌曲 id，`{br}` = 码率（可选）。Meting 兼容接口
+     * （`server=netease&type=url&id={id}`）和返回 JSON `{"url":...}` 的接口都支持。
+     */
+    page_songsrc() {
+      const rows = this.sources().map((s) => {
+        const on = s.enabled !== false;
+        const kind = s.kind === 'json' ? 'JSON 接口' : 'Meting 兼容';
+        let host = s.url;
+        try { host = new URL(s.url.replace('{id}', '0').replace('{br}', '320')).host; } catch { /* 保留原文 */ }
+        const del = s.builtin
+          ? ''
+          : `<button class="btn-side set-path-btn" data-act="srcDel" data-srcid="${U.esc(s.id)}">删除</button>`;
+        return `<div class="set-row set-src-row">
+          <div class="set-text">
+            <div class="set-label">${U.esc(s.name)}<span class="set-src-tag">${s.builtin ? '内置' : '自定义'}</span></div>
+            <div class="set-desc">${U.esc(kind)} · ${U.esc(host)}<br><code class="set-src-url">${U.esc(s.url)}</code></div>
+          </div>
+          <div class="set-ctl">
+            <button class="set-switch${on ? ' on' : ''}" data-src-toggle="${U.esc(s.id)}" role="switch" aria-checked="${on}" aria-label="启用"></button>
+            ${del}
+          </div>
+        </div>`;
+      }).join('');
+      return `<div class="set-page-title">歌曲源</div>
+        ${this.row('会员曲目换源播放', '总开关。关掉后下面的渠道都不会被使用；换源失败时仍按原样报错', this.switchCtl('unblockVip', this.get('unblockVip')))}
+        <div class="set-desc" style="margin:6px 0 10px">按列表顺序依次尝试，某条挂了自动换下一条；同一档位会取体积最大的那条（避免把 30 秒试听当整首）。</div>
+        <div class="set-src-list">${rows}</div>
+        <div class="set-src-add">
+          <div class="set-page-title" style="margin-top:16px">添加渠道</div>
+          <div class="set-desc">支持 Meting 兼容接口（<code>type=url</code>，302 到直链）或返回 JSON <code>{"url":"…"}</code> 的接口。地址里必须带 <code>{id}</code> 占位符。</div>
+          <div class="set-src-fields">
+            <input class="set-input" id="setSrcName" type="text" placeholder="名称（如 我的 Meting）" spellcheck="false">
+            <input class="set-input set-src-url-input" id="setSrcUrl" type="text" placeholder="https://example.com/meting/?server=netease&type=url&id={id}" spellcheck="false">
+          </div>
+          <div class="set-src-addbar">
+            <select class="set-select" id="setSrcKind">
+              <option value="meting">Meting 兼容（302 / JSON / 纯文本）</option>
+              <option value="json">JSON 接口（读 url 字段）</option>
+            </select>
+            <button class="btn-side set-path-btn" data-act="srcAdd">添加渠道</button>
+            <button class="btn-side set-path-btn" data-act="srcReset">恢复内置三源</button>
+          </div>
+          <div class="set-desc" style="margin-top:8px">第三方公益接口随时可能挂或改协议，换源只在这首歌本来放不了时兜底，不会影响能正常播放的歌。</div>
+        </div>`;
+    },
+
     page_look() {
       // 皮肤那一项已按用户要求删掉：标题栏右上角那枚调色板按钮（#tbSkin +
       // .skin-menu）是唯一切换入口，设置里再放一个下拉是重复入口。
@@ -628,7 +882,8 @@
         ${this.row('歌曲列表显示封面', '每首歌标题前的方形缩略图', this.switchCtl('listCover', this.get('listCover')))}
         ${this.row('侧栏歌单显示封面', '用歌单第一首歌的封面替换歌单封面', this.switchCtl('sideCover', this.get('sideCover')))}
         ${this.row('底栏显示评论数', '评论按钮右上角的数量角标', this.switchCtl('commentBadge', this.get('commentBadge')))}
-        ${this.row('悬浮小窗始终置顶', '关掉后小窗会被其他窗口盖住', this.switchCtl('miniOnTop', this.get('miniOnTop')))}`;
+        ${this.row('悬浮小窗始终置顶', '关掉后小窗会被其他窗口盖住', this.switchCtl('miniOnTop', this.get('miniOnTop')))}
+        ${this.row('关闭窗口时显示托盘图标', '开启后点关闭按钮窗口会收进任务栏托盘（图标只在此时出现），点托盘图标可重新打开；关闭则关窗口即退出，不留任何后台图标', this.switchCtl('trayOnClose', this.get('trayOnClose')))}`;
     },
 
     page_side() {
@@ -673,7 +928,7 @@
           <div>源码：<span class="set-link" data-act="repo" title="${U.esc(repoDesktop)}">${U.esc(repoDesktop)}</span></div>
           <div>安卓版：<span class="set-link" data-act="repo-android" title="${U.esc(repoAndroid)}">${U.esc(repoAndroid)}</span></div>
           <div>数据来自网易云音乐公开接口，仅用于学习与个人使用。</div>
-          <div><span class="set-link" data-act="devtools">打开开发者工具</span> · <span class="set-link" data-act="reset">恢复默认设置</span></div>
+          <div><span class="set-link" data-act="devtools">打开开发者工具</span> · <span class="set-link" data-act="reset">恢复默认设置</span> · <span class="set-link" data-act="checkUpdate">检查更新</span></div>
         </div>`;
     },
   };

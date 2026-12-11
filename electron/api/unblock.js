@@ -50,29 +50,102 @@ const https = require('node:https');
 const { URL } = require('node:url');
 
 /**
- * 每个音源一条。`kind` 决定怎么解析响应：
+ * 内置音源。每个源只描述「怎么拼地址」和「怎么读响应」，不再写死成不可变的常量 ——
+ * 用户可以在 设置 →「歌曲源」里启用/停用、调整顺序、添加自己的渠道（1.2.5）。
  *
- *   'json'  —— 回一段 JSON，`url` 字段是直链（gdstudio）
- *   'meting' —— Meting 兼容接口，`type=url` 回 302，`Location` 就是直链；
- *              有些部署会直接回 200 + JSON/纯文本 url，同样兼容
+ *   `kind: 'json'`  —— 回一段 JSON，`url` 字段是直链（gdstudio）
+ *   `kind: 'meting'` —— Meting 兼容接口，`type=url` 回 302，`Location` 就是直链；
+ *                      有些部署会直接回 200 + JSON/纯文本 url，同样兼容
+ *
+ * 自定义源统一用**地址模板**：`{id}` 换成歌曲 id，`{br}` 换成码率（可选）。
+ * 这样用户加的 Meting / JSON 接口都走同一套逻辑，不需要改代码。
  */
-const SOURCES = [
+const BUILTIN_SOURCES = [
   {
     id: 'gdstudio',
+    name: 'GD Studio',
     kind: 'json',
-    build: (id, br) => `https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=${encodeURIComponent(id)}&br=${encodeURIComponent(br)}`,
+    builtin: true,
+    url: 'https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id={id}&br={br}',
   },
   {
     id: 'injiahow',
+    name: 'Injahow（Meting）',
     kind: 'meting',
-    build: (id) => `https://api.injahow.cn/meting/?server=netease&type=url&id=${encodeURIComponent(id)}`,
+    builtin: true,
+    url: 'https://api.injahow.cn/meting/?server=netease&type=url&id={id}',
   },
   {
     id: 'qijieya',
+    name: 'Qijieya（Meting）',
     kind: 'meting',
-    build: (id) => `https://api.qijieya.cn/meting/?server=netease&type=url&id=${encodeURIComponent(id)}`,
+    builtin: true,
+    url: 'https://api.qijieya.cn/meting/?server=netease&type=url&id={id}',
   },
 ];
+
+const SOURCE_KINDS = new Set(['json', 'meting']);
+
+/** 内置源的默认形态（全部启用）。设置页首次打开时也用它。 */
+function builtinDefaults() {
+  return BUILTIN_SOURCES.map((s) => ({ ...s, enabled: true }));
+}
+
+/** 当前生效的源列表（含被用户停用的，顺序即尝试顺序）。 */
+let activeSources = builtinDefaults();
+
+function normalizeSource(raw, i) {
+  if (!raw || typeof raw !== 'object') return null;
+  const url = String(raw.url || '').trim();
+  if (!/^https?:\/\//i.test(url)) return null;
+  const id = String(raw.id || `custom-${i}`).trim() || `custom-${i}`;
+  return {
+    id,
+    name: String(raw.name || raw.id || `源 ${i + 1}`).trim().slice(0, 40) || `源 ${i + 1}`,
+    kind: SOURCE_KINDS.has(raw.kind) ? raw.kind : 'meting',
+    url,
+    enabled: raw.enabled !== false,
+    builtin: !!raw.builtin,
+  };
+}
+
+/**
+ * 覆盖当前源列表（主进程从 config.settings.songSources 读出来交给这里）。
+ * 传空 / 非法时回落到内置三源 —— 用户把源全删光不该等于把功能弄坏。
+ */
+function setSources(list) {
+  if (!Array.isArray(list) || !list.length) {
+    activeSources = builtinDefaults();
+    return activeSources;
+  }
+  const out = [];
+  const seen = new Set();
+  list.forEach((raw, i) => {
+    const s = normalizeSource(raw, i);
+    if (!s || seen.has(s.id)) return;
+    seen.add(s.id);
+    out.push(s);
+  });
+  activeSources = out.length ? out : builtinDefaults();
+  return activeSources;
+}
+
+/** 给设置页 / 诊断用的一份拷贝。 */
+function getSources() {
+  return activeSources.map((s) => ({ ...s }));
+}
+
+/** 本次真正要试的源（停用的跳过）。 */
+function enabledSources() {
+  return activeSources.filter((s) => s.enabled !== false);
+}
+
+/** 把 `{id}` / `{br}` 填进地址模板。 */
+function buildUrl(source, songId, br) {
+  return String(source.url)
+    .replace(/\{id\}/g, encodeURIComponent(String(songId)))
+    .replace(/\{br\}/g, encodeURIComponent(String(br)));
+}
 
 /**
  * 每个音质档位依次尝试的换源码率，数字是接口自己的 `br` 单位（kbps）。
@@ -214,14 +287,14 @@ function pickUrl(res) {
  * 返回 `{ url, br, size }` 或 `null`。任何异常都吞成 `null` —— 换源是可选
  * 增强，它挂了不能让播放主链路跟着抛。
  *
- * @param {object} source SOURCES 里的一条
+ * @param {object} source 源列表里的一条（见 [getSources]）
  * @param {number|string} songId
  * @param {string} wantBr gdstudio 的码率参数；Meting 忽略它
  */
 async function querySource(source, songId, wantBr) {
   let res;
   try {
-    res = await getText(source.build(songId, wantBr), {
+    res = await getText(buildUrl(source, songId, wantBr), {
       // Meting 的 302 后面是音频本体，绝不能跟随
       follow: source.kind !== 'meting',
       redirect: source.kind === 'meting' ? 0 : 3,
@@ -333,7 +406,7 @@ async function findReplacement(songId, quality = 'exhigh') {
     // 30 秒片段，而 qijieya 给的是 9.5 MB 的整首（见上面 FULL_ENOUGH_BYTES
     // 的注释）。先回不代表更完整。
     const probed = [];
-    for (const source of SOURCES) {
+    for (const source of enabledSources()) {
       const got = await querySource(source, songId, br);
       if (!got) continue;
       const p = await probeSource(got, wantType);
@@ -379,7 +452,7 @@ async function findReplacement(songId, quality = 'exhigh') {
  */
 async function anySourceAlive() {
   const probeId = 33894312; // 任意一首长期存在的公开曲目
-  for (const source of SOURCES) {
+  for (const source of enabledSources()) {
     const got = await querySource(source, probeId, '320');
     if (got && got.url) return true;
   }
@@ -393,5 +466,8 @@ module.exports = {
   pickUrl,
   anySourceAlive,
   BR_FOR_QUALITY,
-  SOURCES,
+  SOURCES: BUILTIN_SOURCES,
+  BUILTIN_SOURCES,
+  setSources,
+  getSources,
 };

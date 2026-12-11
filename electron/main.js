@@ -5,10 +5,11 @@
  * The renderer is sandboxed with contextIsolation and talks to us only through
  * `window.ne` (see preload.js). No Node APIs leak into the page.
  */
-const { app, BrowserWindow, ipcMain, protocol, shell, net, screen, dialog, Notification, session } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, shell, net, screen, dialog, Notification, session, Tray, Menu, nativeImage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const { execFile } = require('node:child_process');
 
 const { Netease, QUALITY } = require('./api/endpoints.js');
 const { WebSession } = require('./web-session.js');
@@ -17,6 +18,9 @@ const { WebDriver } = require('./web-driver.js');
 const { Downloader } = require('./download.js');
 const { LocalIndex } = require('./local.js');
 const { uploadFilesSkippingDupes, CLOUD_EXT } = require('./cloud-upload.js');
+// 换源渠道列表（1.2.5）：用户可在 设置 →「歌曲源」里增删/停用，主进程负责把它同步给
+// electron/api/unblock.js 的运行时列表（那边不再写死三条源）。
+const unblockApi = require('./api/unblock.js');
 
 // ---------------------------------------------------------------- profile dir
 //
@@ -252,6 +256,205 @@ function readUnblockVip(cfg) {
   return v === undefined ? UNBLOCK_VIP_DEFAULT : !!v;
 }
 
+/**
+ * 换源渠道列表（1.2.5）。存在 `config.settings.songSources`，缺键 / 非法时用内置三源。
+ *
+ * 渲染层另有一份内置定义（`settings.js` 的 defaultSources）用于首次显示，改内置源时
+ * 两处要一起改；真正执行的是这里同步给 `unblockApi` 的那份。
+ */
+function defaultSongSources() {
+  return unblockApi.BUILTIN_SOURCES.map((s) => ({ ...s, enabled: true }));
+}
+
+function readSongSources(cfg) {
+  const v = cfg && cfg.settings ? cfg.settings.songSources : undefined;
+  return Array.isArray(v) && v.length ? v : null;
+}
+
+// ---------------------------------------------------------------- 托盘（1.2.5）
+
+/**
+ * 「关闭窗口时显示托盘图标」开关（`config.settings.trayOnClose`，默认关）。
+ *
+ * 只在用户主动关掉主窗口时生效：窗口关掉后进程留在后台、任务栏托盘出现图标；
+ * 托盘图标**平时不显示**，窗口一打开就撤掉。开关关着时行为完全不变 —— 关窗口
+ * 就是退出，不留任何后台图标。
+ */
+const TRAY_ON_CLOSE_DEFAULT = false;
+
+function readTrayOnClose(cfg) {
+  const v = cfg && cfg.settings ? cfg.settings.trayOnClose : undefined;
+  return v === undefined ? TRAY_ON_CLOSE_DEFAULT : !!v;
+}
+
+let tray = null;
+/** 真正退出（托盘菜单「退出」/ 系统关机）时置 true，放行窗口的 close 事件。 */
+let quitting = false;
+
+function trayIconPath() {
+  return path.join(__dirname, '..', 'renderer', 'assets', 'icon.ico');
+}
+
+function hideTray() {
+  if (tray && !tray.isDestroyed()) {
+    try { tray.destroy(); } catch { /* 已经没了 */ }
+  }
+  tray = null;
+}
+
+/** 从托盘回到主窗口：窗口还在就显示、没了就重建；同时撤掉托盘图标。 */
+function showMainWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  } else {
+    createWindow();
+  }
+  hideTray();
+}
+
+/** 关掉主窗口后把图标放进任务栏托盘（只在这一刻出现）。 */
+function showTray() {
+  if (tray && !tray.isDestroyed()) return;
+  const img = nativeImage.createFromPath(trayIconPath());
+  if (img.isEmpty()) return; // 图标读不出来就别放一个空白托盘
+  tray = new Tray(img);
+  tray.setToolTip('网易云音乐 Lite');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: '显示主窗口', click: () => showMainWindow() },
+    { type: 'separator' },
+    { label: '退出', click: () => { quitting = true; app.quit(); } },
+  ]));
+  tray.on('click', () => showMainWindow());
+  tray.on('double-click', () => showMainWindow());
+}
+
+// ---------------------------------------------------------------- 检查更新（1.2.5）
+
+const UPDATE_REPO = 'MaiMai0812/netease-lite';
+
+function versionParts(v) {
+  return String(v || '').replace(/^v/i, '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+}
+
+/** a>b 返回 1，相等 0，a<b -1。 */
+function compareVersion(a, b) {
+  const pa = versionParts(a);
+  const pb = versionParts(b);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i += 1) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+/** 问 GitHub 要 latest release（不带登录态，公共接口）。 */
+async function checkUpdate() {
+  const current = app.getVersion();
+  try {
+    const res = await net.fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
+      headers: { 'User-Agent': 'netease-lite-update', Accept: 'application/vnd.github+json' },
+    });
+    if (!res.ok) return { ok: false, current, error: `GitHub 返回 HTTP ${res.status}` };
+    const j = await res.json();
+    const tag = String(j.tag_name || '');
+    const latest = tag.replace(/^v/i, '');
+    return {
+      ok: true,
+      current,
+      latest,
+      tag,
+      newer: compareVersion(latest, current) > 0,
+      notes: typeof j.body === 'string' ? j.body : '',
+      url: j.html_url || '',
+    };
+  } catch (e) {
+    return { ok: false, current, error: e && e.message ? e.message : '网络请求失败' };
+  }
+}
+
+/** 递归覆盖拷贝（不删除目标里多出来的旧文件；app 目录只增改不删）。 */
+function copyDirOver(src, dest) {
+  if (!fs.existsSync(src)) return;
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, entry.name);
+    const d = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyDirOver(s, d);
+    else {
+      try { fs.copyFileSync(s, d); } catch (e) { console.error('[update] copy failed', d, e.message); }
+    }
+  }
+}
+
+function runTar(args) {
+  return new Promise((resolve, reject) => {
+    execFile('tar.exe', args, { windowsHide: true }, (err, _so, se) => {
+      if (err) reject(new Error(String(se || err.message || err)));
+      else resolve();
+    });
+  });
+}
+
+/**
+ * 增量更新：只下这个 tag 的**源码包**（几 MB），解压后覆盖 `resources/app` 里的
+ * electron / renderer / scripts / package.json；`data`（登录态、索引、下载历史）
+ * 原样保留，不动 180MB 的 Electron 运行时和 exe。最后自动重启。
+ */
+async function downloadAndApply(tag) {
+  const ver = String(tag || '').replace(/^v/i, '');
+  if (!/^[0-9A-Za-z._-]+$/.test(ver)) return { ok: false, error: '非法版本号' };
+  const send = (payload) => {
+    try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:progress', payload); } catch { /* 忽略 */ }
+  };
+  const zipUrl = `https://github.com/${UPDATE_REPO}/archive/refs/tags/${encodeURIComponent(tag)}.zip`;
+  const tmpZip = path.join(app.getPath('temp'), `netease-lite-update-${ver}.zip`);
+  const tmpDir = path.join(app.getPath('temp'), `netease-lite-update-${ver}`);
+  try {
+    send({ phase: 'download', received: 0, total: 0 });
+    const res = await net.fetch(zipUrl, { headers: { 'User-Agent': 'netease-lite-update' } });
+    if (!res.ok) return { ok: false, error: `下载失败 HTTP ${res.status}` };
+    const total = Number(res.headers.get('content-length')) || 0;
+    const out = fs.createWriteStream(tmpZip);
+    const reader = res.body.getReader();
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      out.write(Buffer.from(value));
+      received += value.length;
+      send({ phase: 'download', received, total });
+    }
+    await new Promise((resolve) => out.end(resolve));
+
+    send({ phase: 'extract', received, total });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.mkdirSync(tmpDir, { recursive: true });
+    await runTar(['-xf', tmpZip, '-C', tmpDir]);
+
+    const dirs = fs.readdirSync(tmpDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+    const root = dirs.length ? path.join(tmpDir, dirs[0].name) : tmpDir;
+    const appDir = app.getAppPath(); // ...\resources\app
+    for (const dir of ['electron', 'renderer', 'scripts']) {
+      copyDirOver(path.join(root, dir), path.join(appDir, dir));
+    }
+    fs.copyFileSync(path.join(root, 'package.json'), path.join(appDir, 'package.json'));
+
+    send({ phase: 'done' });
+    await new Promise((resolve) => setTimeout(resolve, 500)); // 让进度条把 100% 画出来
+    app.relaunch();
+    app.exit(0);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : '更新失败' };
+  } finally {
+    try { fs.rmSync(tmpZip, { force: true }); } catch { /* 忽略 */ }
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* 忽略 */ }
+  }
+}
+
 function loadConfig() {
   try {
     let raw = fs.readFileSync(configPath, 'utf8');
@@ -274,6 +477,9 @@ function loadConfig() {
   // 「默认开」在已有配置上完全不生效 —— 1.2.0 首版就是这个坑，用户升级后
   // 下了会员曲依然报「暂无版权」。缺键时必须回落到 DEFAULTS 的 `true`。
   ne.setUnblockVip(readUnblockVip(config));
+  // 换源渠道列表同理：冷启动第一次取流之前就得同步好，否则第一首歌还按旧的
+  // 内置三源走（用户在设置里加的渠道要下一首才生效）。
+  unblockApi.setSources(readSongSources(config));
 }
 
 let saveTimer = null;
@@ -620,6 +826,16 @@ function createWindow() {
       e.preventDefault();
       shell.openExternal(url);
     }
+  });
+
+  // 关闭按钮：开了「关闭窗口时显示托盘图标」就把窗口收起来、托盘出现图标；
+  // 关着开关就照旧真的关掉（下面 `closed` 里退出）。
+  mainWindow.on('close', (e) => {
+    if (quitting) return;
+    if (!readTrayOnClose(config)) return;
+    e.preventDefault();
+    mainWindow.hide();
+    showTray();
   });
 
   mainWindow.on('closed', () => {
@@ -1383,7 +1599,14 @@ function registerIpc() {
     // 把「缺键时的默认值」补进去再交给渲染层。不补的话，老配置里没有
     // `settings.unblockVip`，设置页那个开关会显示成关，而主进程实际按默认
     // 的「开」在跑 —— 开关显示的和做的不是一回事，比没有这个开关更糟。
-    settings: { unblockVip: readUnblockVip(config), ...(config.settings || {}) },
+    settings: {
+      unblockVip: readUnblockVip(config),
+      // 老配置没有 songSources 时给内置三源，设置页「歌曲源」才有东西可显示。
+      songSources: readSongSources(config) || defaultSongSources(),
+      // 关窗口收托盘的开关：老配置没有这个键时显示为关（默认行为 = 关窗口即退出）。
+      trayOnClose: readTrayOnClose(config),
+      ...(config.settings || {}),
+    },
   }));
   ipcMain.handle('config:set', (_e, patch) => {
     Object.assign(config, patch);
@@ -1397,6 +1620,10 @@ function registerIpc() {
     // 不能让人以为「设置没反应」而重启一次。
     if (patch && patch.settings && Object.prototype.hasOwnProperty.call(patch.settings, 'unblockVip')) {
       ne.setUnblockVip(readUnblockVip({ settings: patch.settings }));
+    }
+    // 换源渠道列表也当场生效（设置页每存一次都会带上完整 songSources）。
+    if (patch && patch.settings && Object.prototype.hasOwnProperty.call(patch.settings, 'songSources')) {
+      unblockApi.setSources(readSongSources({ settings: patch.settings }));
     }
     return { ok: true, config: { ...config, cookie: undefined } };
   });
@@ -1596,6 +1823,10 @@ function registerIpc() {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
     return { ok: true };
   });
+
+  // ------------------------------------------------------------ 检查更新（1.2.5）
+  ipcMain.handle('update:check', () => checkUpdate());
+  ipcMain.handle('update:download', (_e, { tag } = {}) => downloadAndApply(tag));
 
   // ------------------------------------------------------------ 下载（第 5 点）
 
@@ -1922,9 +2153,14 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) showMainWindow();
+      else {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+    } else {
+      createWindow();
     }
   });
 
@@ -1944,6 +2180,7 @@ if (!app.requestSingleInstanceLock()) {
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      else if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindow();
     });
   });
 
@@ -1954,6 +2191,8 @@ if (!app.requestSingleInstanceLock()) {
     app.quit();
   });
   app.on('before-quit', () => {
+    quitting = true;
+    hideTray();
     webSession.destroy();
     stopDrivePoll();
     webDriver.close().catch(() => {});
