@@ -111,9 +111,9 @@ function mimeOf(buf) {
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
   if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
   if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
-  // 官方那份写 `image/jpg`（少个 e），这里跟它走 —— 用户是逐字节比的，
-  // 而 `image/jpg` 虽然不在 IANA 表里，各家播放器都认。
-  return 'image/jpg';
+  // 现行官方客户端（3.1.23 起）的 APIC 写的是规范的 `image/jpeg`（带 e），
+  // 这里跟它走。旧版写 `image/jpg`，各家播放器都认，但逐字节比对会差一个字母。
+  return 'image/jpeg';
 }
 
 /** 封面帧。`cover` 是图片的原始字节，取不到就不写这一帧。 */
@@ -123,10 +123,9 @@ function coverFrame(cover) {
     Buffer.from([0x00]),                              // 编码：描述串用 ISO-8859-1
     Buffer.from(mimeOf(cover), 'latin1'),
     Buffer.from([0x00]),                              // MIME 结束
-    Buffer.from([0x00]),                              // 图片类型 0 = 其他
-                                                      // （官方写 0。原来我们写 3
-                                                      // 「封面正面」，语义上更准，
-                                                      // 但要对齐官方就得写 0）
+    Buffer.from([0x06]),                              // 图片类型
+                                                      // 现行官方写 0x06（旧版是 0x00）。
+                                                      // 逐字节对齐官方就照它写。
     Buffer.from([0x00]),                              // 描述串为空，直接结束
     cover,
   ]);
@@ -159,7 +158,7 @@ function coverFrame(cover) {
  * @param {string[]} info.transNames
  * @returns {Buffer} 完整的 COMM 帧
  */
-function commFrame(info) {
+function commBase64(info) {
   const plain = Buffer.from(commJson(info), 'utf8');
   const pad = 16 - (plain.length % 16);
   const buf = Buffer.alloc(plain.length + pad, pad);
@@ -167,45 +166,72 @@ function commFrame(info) {
   const cipher = crypto.createCipheriv('aes-128-ecb', COMM_KEY, null);
   cipher.setAutoPadding(false);
   const enc = Buffer.concat([cipher.update(buf), cipher.final()]);
+  return enc.toString('base64');
+}
+
+function commFrame(info) {
   const body = Buffer.concat([
     Buffer.from([0x00]),                        // 编码 0
     Buffer.from('XXX', 'latin1'),               // 语言，官方写 XXX
     Buffer.from([0x00]),                        // 描述串为空
     Buffer.from(COMM_PREFIX, 'latin1'),
-    Buffer.from(enc.toString('base64'), 'latin1'),
+    Buffer.from(commBase64(info), 'latin1'),
   ]);
   return frame('COMM', body);
 }
 
 /**
- * 拼 `COMM` 的明文 JSON。
+ * 拼 `COMM` 的明文 JSON —— **现行官方客户端（3.1.23 起）的格式**。
  *
- * 手拼而不是 `JSON.stringify`：官方那份的键顺序是固定的（`format` `musicId`
- * `musicName` `artist` `album` `albumId` `albumPicDocId` `albumPic` `mvId` `flag`
- * `bitrate` `duration` `gain` `alias` `transNames`），而且**斜杠要转义成 `\/`**
- * （Java 系 JSON 库的 `escapeForwardSlash`）—— `JSON.stringify` 不转斜杠，
- * 明文长度一不同密文就完不一样了。
+ * 2026-12 用户反馈「换源下的歌官方 app 认不出来」，把官方自己下的文件（同一首歌
+ * 21→22）和我们换源下的放在一起比，`COMM` 解出来的 JSON 完全是另一种形状：
+ *
+ * ```text
+ * 官方(新): music:{"musicId":"2011887272","musicName":"21→22","artist":[["あよ","29500370"]],
+ *           "albumId":"157641266","album":"…","albumPicDocId":"109951168208262671",
+ *           "albumPic":"http://…/109951168208262671.jpg","bitrate":320000,
+ *           "mp3DocId":"3f7bef07ff25cd2498bc53e11bf2b479","duration":290933,"mvId":"",
+ *           "alias":[],"transNames":[],"format":"mp3","fee":0,"volumeDelta":-10.2379}
+ *
+ * 我们(旧): music:{"format":"mp3","musicId":2011887272, …(id 全是数字、没有 mp3DocId /
+ *           volumeDelta / fee、斜杠被转义)…}
+ * ```
+ *
+ * 关键差别（按官方那份逐字节抄）：
+ *   - **所有 id 都是字符串**（`"musicId":"…"`、`artist` 里的 id、`albumId`、
+ *     `albumPicDocId`、`mvId`）。这正是旧文件被拒的主因：新版解析器按字符串取，
+ *     碰到数字直接判整段非法，于是「这不是我下的文件」。
+ *   - 多了 `mp3DocId` / `fee` / `volumeDelta` 三个字段，少了 `flag`。
+ *   - **斜杠不转义**（官方明文是 `http://…`，不是 `http:\/\/…`）。
+ *   - 键顺序也变了：`musicId` 打头，`format` 挪到最后。
+ *
+ * 另外官方把 `albumPicDocId` 写成封面 **picId**（不是 URL 末尾那个数）—— 两者
+ * 多数歌相同、少数差几个数字（见 download.js 的 _commInfo）。这里按传入值原样写。
  */
 function commJson(info) {
-  const q = (s) => JSON.stringify(String(s == null ? '' : s)).replace(/\//g, '\\/');
+  // 只是 JSON 字符串转义（引号/反斜杠/控制符），**不转斜杠**，跟新官方一致。
+  const q = (s) => JSON.stringify(String(s == null ? '' : s));
+  // id 一律当字符串写（含引号）；Number 会丢 18 位 id 的精度，这里绝不走 Number。
+  const s = (v) => q(v == null ? '' : String(v));
   const arr = (list) => '[' + (list || []).map(q).join(',') + ']';
-  const artists = (info.artists || []).map(([n, id]) => `[${q(n)},${id}]`).join(',');
+  const artists = (info.artists || []).map(([n, id]) => `[${q(n)},${s(id)}]`).join(',');
   return 'music:{'
-    + '"format":"mp3"'
-    + `,"musicId":${info.musicId}`
+    + `"musicId":${s(info.musicId)}`
     + `,"musicName":${q(info.musicName)}`
     + `,"artist":[${artists}]`
+    + `,"albumId":${s(info.albumId)}`
     + `,"album":${q(info.album)}`
-    + `,"albumId":${info.albumId || 0}`
-    + `,"albumPicDocId":${info.albumPicDocId || 0}`
+    + `,"albumPicDocId":${s(info.albumPicDocId)}`
     + `,"albumPic":${q(info.albumPic)}`
-    + `,"mvId":${info.mvid || 0}`
-    + ',"flag":0'
-    + `,"bitrate":${info.bitrate || 0}`
-    + `,"duration":${info.durationMs || 0}`
-    + `,"gain":${info.gain || 0}`
+    + `,"bitrate":${Number(info.bitrate) || 0}`
+    + `,"mp3DocId":${q(info.mp3DocId || '')}`
+    + `,"duration":${Number(info.durationMs) || 0}`
+    + `,"mvId":${s(info.mvid ? String(info.mvid) : '')}`
     + `,"alias":${arr(info.alias)}`
     + `,"transNames":${arr(info.transNames)}`
+    + ',"format":"mp3"'
+    + `,"fee":${Number(info.fee) || 0}`
+    + `,"volumeDelta":${Number(info.volumeDelta) || 0}`
     + '}';
 }
 
@@ -236,26 +262,27 @@ function buildTag(info) {
   const tight = (v) => String(v == null ? '' : v).replace(/ \/ /g, '/');
   const frames = [
     textFrame('TSSE', ENCODER),
-    coverFrame(info.cover),
     info.comm ? commFrame(info.comm) : null,
     // 官方把 TALB 放在 TIT2 前面，这里也照这个顺序。
     textFrame('TALB', info.album),
     textFrame('TIT2', info.title),
     textFrame('TPE1', tight(info.artist)),
-    // TPE2 是「专辑艺术家」。官方那份把它写成和 TPE1 一样，多歌手时也是整串。
-    textFrame('TPE2', tight(info.albumArtist || info.artist)),
+    // 现行官方那份文件里**没有 TPE2**（专辑艺术家），APIC 也是排在最后一帧 ——
+    // 旧版是 TPE2 在前、APIC 在第二。逐字节对齐就照新版：去掉 TPE2、APIC 殿后。
+    //
     // 碟号补两位：官方写 `01` 而不是 `1`（同一份对照文件里 TRCK 是 `1`、
     // TPOS 是 `01`，它俩的补零规则本来就不一样，照抄即可）。
     //
     // 多碟合集里官方写的是**碟名原文** `disc1 万籁拂旧尘`（用户 m15041 那轮补的）：
     // 那段文字在 `/v3/song/detail` 的 `cd` 字段里就有，原样搬过来即可。
-    // 判据不能只看 `discNo > 0` —— 万一碟号解析失败但碟名拿到了，照样要写这一帧，
-    // 否则官方 app 下的文件在资源管理器「详细信息」里会多我们一行「集的一部分」。
+    // 判据不能只看 `discNo > 0` —— 万一碟号解析失败但碟名拿到了，照样要写这一帧。
     info.discNo > 0 || (info.comm && info.comm.discText)
       ? textFrame('TPOS', (info.comm && info.comm.discText) || String(info.discNo).padStart(2, '0'))
       : null,
     // TRCK / TPOS 是「当前/总数」格式，我们只知道当前值。
     info.trackNo > 0 ? textFrame('TRCK', String(info.trackNo)) : null,
+    // APIC 放最后（对齐现行官方）。
+    coverFrame(info.cover),
   ].filter(Boolean);
 
   const body = Buffer.concat(frames);
@@ -429,4 +456,31 @@ function makeStripper(onSkip) {
   });
 }
 
-module.exports = { buildTag, commJson, commFrame, coverUrl, writeTag, fetchCover, makeStripper };
+/**
+ * 文件**末尾**的 128 字节 ID3v1 标签（现行官方客户端会写）。
+ *
+ * 官方文件结构是「`ID3v2` 在头 + 音频 + `ID3v1` 在尾」。尾部这段 ID3v1 的
+ * 注释域（comment，第 97…126 字节）写的是
+ * `"163 key(Don't modify):" + base64 前 6 个字符`，后面补 `00 02`，genre 字节 `ff`。
+ * 它本身解不出完整 JSON（30 字节装不下），官方 app 主要拿它当「这是网易自己下的
+ * 文件」的旁证；但为了和官方那份**逐字节一致**，这里照样补上。
+ *
+ * @param {string} commB64 {@link commBase64} 的结果（COMM 帧里那段 base64）
+ * @returns {Buffer} 128 字节
+ */
+function id3v1Tail(commB64) {
+  const t = Buffer.alloc(128, 0);
+  t.write('TAG', 0, 3, 'latin1');
+  // 注释域 30 字节：前缀(22) + base64 前 6 字符 = 28，再补 0x00 0x02 凑满，
+  // genre 在第 127 字节写 0xff（官方如此）。
+  const comment = (COMM_PREFIX + String(commB64 || '').slice(0, 6)).slice(0, 28);
+  Buffer.from(comment, 'latin1').copy(t, 97);
+  t[125] = 0x00;
+  t[126] = 0x02;
+  t[127] = 0xff;
+  return t;
+}
+
+module.exports = {
+  buildTag, commJson, commFrame, commBase64, id3v1Tail, coverUrl, writeTag, fetchCover, makeStripper,
+};

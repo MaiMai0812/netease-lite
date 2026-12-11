@@ -26,10 +26,12 @@
  */
 const path = require('node:path');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { net } = require('electron');
-const { writeTag, makeStripper } = require('./id3');
+const id3 = require('./id3');
+const { writeTag, makeStripper } = id3;
 
 /**
  * 文件名净化。
@@ -352,37 +354,54 @@ class Downloader {
   }
 
   /**
-   * 拼 `COMM` 帧要用的字段（用户 m11461 第①点）。
+   * 拼 `COMM` 帧要用的字段（现行官方客户端 3.1.23 起的格式）。
    *
-   * 三个值的来源，都踩过一下：
+   * 2026-12 这一版改了三处，都是为了「官方 app 认得出」这份文件：
    *
-   *   - `albumPic` 官方写的是 **http**（不是 https），且**不带任何查询参数**。
-   *     直接拿 `song.cover` 不行 —— 它可能已经被上游改写成 https 了，照抄会和
-   *     官方差 1 个字符。
-   *   - `albumPicDocId` 是封面 URL 末尾那个数字（`…/109951172148710780.jpg`），
-   *     不是专辑 id。抠不出来就写 0。
-   *   - `gain` 官方写的是 ReplayGain 值（-9.312800407409668 这种），**四个取流接口
-   *     里恒为 0** —— 要拿到得把整首歌解码做 EBU R128 响度分析。这里写 0 并在注释
-   *     里认账：官方 app 靠 `musicId` 认文件，`gain` 只影响音量归一化。
+   *   - **id 一律保留字符串原样**。原来 `albumPicDocId` 走 `Number(…)`，18 位的
+   *     封面 id（`109951168208262671`）超过 `Number.MAX_SAFE_INTEGER`，一过 Number
+   *     就变成 `…670`，跟官方差 1，标签内容对不上（用户这次两首文件大小/内容都对不上
+   *     的直接来源之一）。现在从 picUrl 里抠出的**数字字符串**直接用，绝不过 Number。
+   *
+   *   - `albumPicDocId` 优先取专辑的 `picId`（官方写的是它）；老接口只给 picUrl 时，
+   *     退化成从 picUrl 末尾抠出的那段数字（绝大多数歌这两者相同）。
+   *
+   *   - `albumPic` 官方写的是 **http**、**不带查询参数**的封面地址；`volumeDelta`
+   *     是音量增益（四个取流接口里通常没有，取不到就 0）；`mp3DocId` 是官方自己算
+   *     的文件指纹，我们拿不到服务端的原值 —— 用「musicId+bitrate+duration」的 md5
+   *     占位（官方解析时并不靠它认歌，只当文件指纹展示）。
    */
-  _commInfo(song, br) {
+  _commInfo(song, br, gain, md5) {
     if (!song || !song.id) return null;
     const pic = String(song.cover || '')
       .replace(/^https:/i, 'http:')
       .replace(/\?.*$/, '');
-    const docId = Number((/(\d+)\.[A-Za-z0-9]+$/.exec(pic) || [])[1]) || 0;
+    // 从 picUrl 末尾抠出的 docId，**保持字符串**，不要 Number（会丢精度）。
+    const urlDocId = (/(\d+)\.[A-Za-z0-9]+$/.exec(pic) || ['', ''])[1];
+    const albumPicDocId = (song.album && (song.album.picIdStr || song.album.picId)) || urlDocId || '';
+    const bitrate = br || 0;
+    const durationMs = song.duration || 0;
+    // **官方标签里的 `mp3DocId` 就是取流接口 `/song/enhance/player/url` 返回的 `md5`**
+    // （实测 song 2011887272：接口 md5 = 官方 COMM 里的 mp3DocId = 3f7bef07…）。
+    // 换源那条没有网易的 md5（_maybeUnblock 已置空），退回用 id+bitrate+duration 的 md5 占位。
+    const mp3DocId = String(md5 || '') || crypto.createHash('md5')
+      .update(`${song.id}:${bitrate}:${durationMs}`)
+      .digest('hex');
     return {
       musicId: song.id,
       musicName: song.name || '',
       artists: (song.artists || []).map((a) => [a.name, a.id]),
       album: (song.album && song.album.name) || '',
-      albumId: (song.album && song.album.id) || 0,
-      albumPicDocId: docId,
+      albumId: (song.album && song.album.id) || '',
+      albumPicDocId: String(albumPicDocId),
       albumPic: pic,
       mvid: song.mvid || 0,
-      bitrate: br || 0,
-      durationMs: song.duration || 0,
-      gain: 0,
+      bitrate,
+      mp3DocId,
+      durationMs,
+      // 官方新格式的字段名是 volumeDelta；取不到真实增益就 0（不是旧版的 gain）。
+      volumeDelta: Number(gain) || 0,
+      fee: Number(song.fee) || 0,
       alias: song.alias || [],
       transNames: [],
       // 碟名原文（`disc1 万籁拂旧尘`）。TPOS 帧照它写；空串时 id3.js 退回补两位的碟号。
@@ -795,8 +814,18 @@ class Downloader {
 
       let out;
       let onCount;
+      // MP3 的 COMM 帧内容只算一次：既给头部的 ID3v2.3，也给尾部的 ID3v1（要 base64）。
+      let commInfo = null;
+      let commB64 = null;
+      if (ext === '.mp3') {
+        // 每日推荐 / 搜索这些来源的歌曲对象没有音轨号和碟号，先补一次详情
+        await this._fillTrackNumbers(task._song);
+        commInfo = this._commInfo(task._song, info.br, info.gain, info.md5);
+      }
       if (resume) {
         // 续传：标签和前半段音频都已经在 .part 里，直接往后接
+        // 尾部 ID3v1 也要补（上一轮没下完，从没写过尾部）；base64 用同一份 comm 现算。
+        if (commInfo) commB64 = id3.commBase64(commInfo);
         const before = task.received;
         onCount = (n) => {
           task.received = before + n;
@@ -810,19 +839,19 @@ class Downloader {
         // 往下走，音频会从 0 开始重新写一份「没有标签但能播」的文件。
         // FLAC 例外：ID3 是 MP3 的标签格式，前面硬挂一段会让一部分播放器认不出。
         if (ext === '.mp3') {
-          // 每日推荐 / 搜索这些来源的歌曲对象没有音轨号和碟号，先补一次详情
-          await this._fillTrackNumbers(task._song);
-          await writeTag(part, {
+          const ok = await writeTag(part, {
             title: task._song.name || task.name,
             artist: task.artistText,
             album: (task._song.album && task._song.album.name) || '',
             trackNo: task._song.trackNo || 0,
             discNo: task._song.discNo || 0,
             cover: task.cover,
-            // COMM 帧：官方 app 靠这段认「这是我自己下的文件」（m11461 第①点）。
-            comm: this._commInfo(task._song, info.br),
-            padding: 128,
+            // COMM 帧：官方 app 靠这段认「这是我自己下的文件」。
+            comm: commInfo,
+            // 现行官方那份标签尾巴留白是 1024 字节，照它写（不写也能播，但逐字节比会差）。
+            padding: 1024,
           });
+          if (ok && commInfo) commB64 = id3.commBase64(commInfo);
         } else {
           fs.writeFileSync(part, Buffer.alloc(0));
         }
@@ -848,6 +877,12 @@ class Downloader {
           out,
         );
         task.skip = skipped;
+      }
+
+      // 音频写完后补上文件**末尾**的 128 字节 ID3v1（现行官方文件就是这么收尾的）。
+      // 只对 MP3、且头部标签确实写成功（拿到了 COMM base64）时才补。
+      if (ext === '.mp3' && commB64) {
+        try { fs.appendFileSync(part, id3.id3v1Tail(commB64)); } catch { /* 补不上不影响播放 */ }
       }
 
       // 下完才把 .part 改成正式文件名：中途退出时目录里永远只有一个半成品，

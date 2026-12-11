@@ -883,6 +883,8 @@ class Netease extends NeteaseClient {
       level: d.level || null,
       type: d.type || null,
       md5: d.md5 || null,
+      // 音量增益（写 ID3 的 volumeDelta 用；换源拿不到时为 null）。
+      gain: d.gain,
       // freeTrialInfo present => only a preview clip is available
       trial: d.freeTrialInfo ? { start: d.freeTrialInfo.start, end: d.freeTrialInfo.end } : null,
       playable: !!d.url,
@@ -979,6 +981,10 @@ class Netease extends NeteaseClient {
       // `type` 是服务端真正给出的容器（mp3 / flac / m4a…），下载时以它为准定后缀
       type: d.type || null,
       fee: d.fee,
+      // 音量增益（写 ID3 的 volumeDelta 用）。
+      gain: d.gain,
+      // 文件 md5 —— 官方 ID3 的 `mp3DocId` 就是它（见 id3.js 的 commJson 说明）。
+      md5: d.md5 || null,
       // 只有试听片段（非会员点会员曲）时必须能认出来：把 30 秒试听存成
       // 「整首」比直接失败更糟 —— 用户以为下好了。
       trial: d.freeTrialInfo ? { start: d.freeTrialInfo.start, end: d.freeTrialInfo.end } : null,
@@ -1692,7 +1698,13 @@ function normalizeSong(s) {
     // v6 playlist rows carry `tns`; search results carry `alia`
     alias: s.alia || s.tns || [],
     cover: album.picUrl || s.picUrl || '',
-    album: { id: album.id, name: album.name || '' },
+    // `picId` 是封面在 CDN 上的 docId（写 ID3 的 albumPicDocId 用）。它常是 18 位大数，
+    // 走 Number 会丢精度，所以优先留字符串形态（`picId_str`，或接口本就给字符串时）。
+    album: {
+      id: album.id,
+      name: album.name || '',
+      picIdStr: album.picId_str || (typeof album.picId === 'string' ? album.picId : ''),
+    },
     artists: artists.map((a) => ({ id: a.id, name: a.name })),
     artistText: artists.map((a) => a.name).join('/'),
     duration: s.dt || s.duration || 0,
